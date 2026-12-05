@@ -136,3 +136,47 @@ export function sunAlt(jd: number, lat: number, lon: number): number {
   const sd: RaDec = sunRaDec(jd);
   return altOf(sd.ra / 15, sd.dec, jd, lat, lon);
 }
+
+/** 太阳真黄经归一化到 [0, 360) */
+function norm360(deg: number): number {
+  return ((deg % 360) + 360) % 360;
+}
+
+/** 二十四节气名称（按太阳黄经 0° 起每 15° 排列） */
+const SOLAR_TERMS: string[] = [
+  '春分', '清明', '谷雨', '立夏', '小满', '芒种',
+  '夏至', '小暑', '大暑', '立秋', '处暑', '白露',
+  '秋分', '寒露', '霜降', '立冬', '小雪', '大雪',
+  '冬至', '小寒', '大寒', '立春', '雨水', '惊蛰'
+];
+
+/**
+ * 判断东八区某日是否为二十四节气当天（纯本地太阳黄经计算，零依赖）。
+ * 若当天 00:00–24:00 太阳黄经跨越 15° 整数倍，则返回对应节气名，否则返回空串。
+ */
+export function solarTermOf(y: number, m: number, d: number): string {
+  const lon0: number = norm360(sunEclipticLon(julianDay(y, m, d, -8)));
+  const lon1: number = norm360(sunEclipticLon(julianDay(y, m, d + 1, -8)));
+  const k0: number = Math.floor(lon0 / 15);
+  const k1: number = Math.floor(lon1 / 15);
+  if (k0 !== k1) {
+    return SOLAR_TERMS[k1 % 24];
+  }
+  return '';
+}
+
+/**
+ * 判断某观测夜（当天 12:00 到次日 12:00 东八区）是否跨越满月（望）或新月（朔）精确时刻。
+ * 每个朔望月严格只命中 1 晚，避免连续两天重复触发。
+ * 返回 '满月' | '新月' | ''。
+ */
+export function moonPhaseEvent(y: number, m: number, d: number): string {
+  const jd0: number = julianDay(y, m, d, 4);   // 当天 12:00 东八区
+  const jd1: number = julianDay(y, m, d, 28);  // 次日 12:00 东八区
+  const age0: number = moonEq(jd0).age;
+  const age1: number = moonEq(jd1).age;
+  const halfCycle: number = 29.53 / 2;
+  if (age0 <= halfCycle && age1 > halfCycle) return '满月';
+  if (age0 > 27 && age1 < 2.5) return '新月';
+  return '';
+}

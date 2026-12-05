@@ -19,7 +19,7 @@ export class LatLon {
 }
 
 /** 粗略判断是否在中国境外（境外不做偏移） */
-function outOfChina(lat: number, lon: number): boolean {
+export function outOfChina(lat: number, lon: number): boolean {
   return !(lon > 73.66 && lon < 135.05 && lat > 3.86 && lat < 53.55);
 }
 
@@ -51,6 +51,19 @@ export function wgs84ToGcj02(lat: number, lon: number): LatLon {
   dLat = (dLat * 180.0) / ((A * (1 - EE)) / (magic * sqrtMagic) * PI);
   dLon = (dLon * 180.0) / (A / sqrtMagic * Math.cos(radLat) * PI);
   return new LatLon(lat + dLat, lon + dLon);
+}
+
+/** GCJ-02 → WGS-84（两次迭代，误差 < 1 米；中国境外原样返回） */
+export function gcj02ToWgs84(lat: number, lon: number): LatLon {
+  if (outOfChina(lat, lon)) return new LatLon(lat, lon);
+  let wLat: number = lat;
+  let wLon: number = lon;
+  for (let i = 0; i < 2; i++) {
+    const g: LatLon = wgs84ToGcj02(wLat, wLon);
+    wLat += lat - g.lat;
+    wLon += lon - g.lon;
+  }
+  return new LatLon(wLat, wLon);
 }
 
 const RAD: number = Math.PI / 180.0;

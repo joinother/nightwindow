@@ -1,18 +1,23 @@
 import { City, DayData, HourlyWeather, ScoreResult, TargetPoint, Window } from '../core/data/Models';
-import { scoreFor, windowFor, DEEP_TARGETS, milkyWayScore, milkyWayParts, MwParts } from '../core/score/Score';
+import { scoreFor, windowFor, DEEP_TARGETS, milkyWayScore, milkyWayParts, MwParts,
+  effectiveLimitMag, moonPhaseName } from '../core/score/Score';
 import { nearestDarkSite, DarkHint } from '../core/data/DarkSites';
 import { WeatherBundle } from '../core/weather/WeatherTypes';
+import { NightTheme, resolveNightTheme } from '../core/astro/AstroTheme';
 
 /** 一天的概览（七天页用） */
 @ObservedV2
 export class DayScore {
+  @Trace absOffset: number = 0;
   @Trace label: string = '';
   @Trace weekday: string = '';
   @Trace total: number = 0;
   @Trace grade: string = '';
   @Trace windowText: string = '';
   @Trace targetName: string = '';
-  @Trace wet: boolean = false;   // 当晚有中雨以上降水
+  @Trace badge: string = '';
+  @Trace wet: boolean = false;        // 当晚有中雨以上降水
+  @Trace hasWeather: boolean = false; // 是否有真实气象预报（false 时不显示假分）
 }
 
 export const CITIES: City[] = [
@@ -39,24 +44,102 @@ export class TonightViewModel {
   @Trace refScore: number = 0;
   @Trace mwScore: number = 0;   // 银河指数（红针）
   @Trace mwParts: MwParts = new MwParts();
+  @Trace currentHourly: HourlyWeather[] = [];
+  @Trace nightTempNote: string = '';
+  @Trace airNote: string = '';
+  @Trace theme: NightTheme = new NightTheme();
 
-  /** 天气状态：是否拿到真实预报、来源、更新时间 */
+  /** 天气状态：是否拿到真实预报、来源、更新时间、降级原因 */
   @Trace weatherOk: boolean = false;
   @Trace weatherSource: string = '无预报';
   @Trace weatherUpdated: number = 0;
   @Trace weatherStale: boolean = false;
+  @Trace weatherDegraded: string = '';     // '' | 'quota' | 'offline'
+  @Trace weatherAttempted: boolean = false;
 
   /** 今夜真实天气（拿到后覆盖演示数据） */
   private dayNow: DayData | null = null;
   private weekData: DayData[] = [];
   @Trace weekLoaded: boolean = false;
 
-  /** 某天的天气：今夜用真实数据，其余暂时用演示数据 */
   /** 灌入 7 天真实数据 */
   setWeek(days: DayData[]): void {
     this.weekData = days;
     this.weekLoaded = days.length > 0;
     this.refresh();
+  }
+
+  /** 基准夜的 YYYY-MM-DD（供 168h 复用匹配今夜） */
+  static todayKey(): string {
+    return TonightViewModel.BASE[0].toString() + '-'
+      + TonightViewModel.BASE[1].toString().padStart(2, '0') + '-'
+      + TonightViewModel.BASE[2].toString().padStart(2, '0');
+  }
+
+  private dateKeyAt(absOffset: number): string {
+    const dt: Date = new Date(TonightViewModel.BASE[0], TonightViewModel.BASE[1] - 1,
+      TonightViewModel.BASE[2] + absOffset);
+    return dt.getFullYear().toString() + '-'
+      + (dt.getMonth() + 1).toString().padStart(2, '0') + '-'
+      + dt.getDate().toString().padStart(2, '0');
+  }
+
+  /** 某一晚是否有真实气象预报（0=今夜看 dayNow 或 weekData；其余看 weekData） */
+  hasRealWeatherAt(absOffset: number): boolean {
+    if (absOffset === 0 && this.dayNow !== null) return true;
+    return this.realDay(this.dateKeyAt(absOffset)) !== null;
+  }
+
+  /** 当前页是否处于 L3 纯离线天文模式（已尝试取数但无气象预报，严禁显示假分数） */
+  @Computed
+  get isAstroOnly(): boolean {
+    const _o: number = this.dayOffset;
+    const _ok: boolean = this.weatherOk;
+    const _wk: boolean = this.weekLoaded;
+    const _att: boolean = this.weatherAttempted;
+    if (!_att) return false;
+    return !this.hasRealWeatherAt(_o);
+  }
+
+  /** 缓存陈旧时长的人类可读文案 */
+  @Computed
+  get weatherAgeText(): string {
+    if (this.weatherUpdated <= 0) return '';
+    const diffMin: number = Math.max(0, Math.round((Date.now() - this.weatherUpdated) / 60000));
+    if (diffMin < 2) return '刚刚';
+    if (diffMin < 60) return diffMin.toString() + ' 分钟前';
+    const hrs: number = Math.round(diffMin / 60);
+    return hrs.toString() + ' 小时前';
+  }
+
+  /** L2/L3 诚实提示文案（正常时为空串，不打扰主屏） */
+  @Computed
+  get degradedNote(): string {
+    if (this.isAstroOnly) {
+      if (this.dayOffset === 0 || !this.weekLoaded) {
+        if (this.weatherDegraded === 'quota') {
+          return '今日气象额度已用完 · 仅展示离线天文信息';
+        }
+        if (this.weatherDegraded === 'rate_limited') {
+          return '请求过于频繁 · 稍后再试（已保留离线天文）';
+        }
+        return '暂无气象预报 · 仅展示离线天文信息';
+      }
+      return '超出 7 天预报范围 · 仅展示离线天文信息';
+    }
+    if (this.weatherOk && this.weatherStale && this.weatherDegraded === 'quota') {
+      const age: string = this.weatherAgeText;
+      return age.length > 0
+        ? ('气象额度已达上限 · 当前使用 ' + age + ' 缓存')
+        : '气象额度已达上限 · 当前使用缓存';
+    }
+    if (this.weatherOk && this.weatherStale && this.weatherDegraded === 'offline') {
+      const age: string = this.weatherAgeText;
+      return age.length > 0
+        ? ('当前离线 · 使用 ' + age + ' 缓存')
+        : '当前离线 · 使用本地缓存';
+    }
+    return '';
   }
 
   /** 找某一天的真实数据，没有就退回示例 */
@@ -67,28 +150,26 @@ export class TonightViewModel {
     return null;
   }
 
-  private dayFor(offset: number): DayData {
-    if (offset === 0 && this.dayNow !== null) return this.dayNow;
+  /** 按相对 BASE 的绝对天数偏移取该夜天气（0=今夜，+1=明夜，-1=昨夜） */
+  private dayFor(absOffset: number): DayData {
+    if (absOffset === 0 && this.dayNow !== null) return this.dayNow;
     if (this.weekData.length > 0) {
-      const dt: Date = new Date(TonightViewModel.BASE[0], TonightViewModel.BASE[1] - 1,
-        TonightViewModel.BASE[2] + this.dayOffset + offset);
-      const ymd: string = dt.getFullYear().toString() + '-'
-        + (dt.getMonth() + 1).toString().padStart(2, '0') + '-'
-        + dt.getDate().toString().padStart(2, '0');
-      const hit: DayData | null = this.realDay(ymd);
+      const hit: DayData | null = this.realDay(this.dateKeyAt(absOffset));
       if (hit !== null) return hit;
     }
     const base: number[] = [8, 14, 22, 30, 38, 26, 12];
-    const i: number = Math.max(0, Math.min(6, offset));
+    const i: number = ((absOffset % base.length) + base.length) % base.length;
     return this.demoDayOffset(base[i]);
   }
 
   /** 由外部注入取到的天气，然后重算 */
   applyWeather(b: WeatherBundle): void {
+    this.weatherAttempted = true;
     this.weatherOk = b.ok;
     this.weatherSource = b.source;
     this.weatherUpdated = b.updatedAt;
     this.weatherStale = b.stale;
+    this.weatherDegraded = b.degraded;
     this.dayNow = b.ok ? b.day : null;
     this.refresh();
   }
@@ -140,11 +221,23 @@ export class TonightViewModel {
     return (d.getMonth() + 1).toString() + '月' + d.getDate().toString() + '日 ' + wd[d.getDay()];
   }
 
-  /** 切到下一晚（+1）或上一晚（-1） */
-  changeNight(delta: number): void {
+  /** 切到指定绝对天数偏移（0=今夜 .. 6=第 7 晚，严格对齐 168h 真实预报窗口） */
+  setNightOffset(absOffset: number): boolean {
+    if (absOffset < 0 || absOffset > 6 || absOffset === this.dayOffset) return false;
+    this.dayOffset = absOffset;
+    try {
+      this.refresh();
+    } catch (e) {
+      const err = e as Error;
+      console.error('NightWindow setNightOffset failed: ' + err.message);
+    }
+    return true;
+  }
+
+  /** 切到下一晚（+1）或上一晚（-1），仅在今夜起未来 7 晚（0..6）内切换 */
+  changeNight(delta: number): boolean {
     const next: number = this.dayOffset + delta;
-    // 限制在 -6..+6，避免滑到没有数据也没有意义的日期
-    if (next < -6 || next > 6) return;
+    if (next < 0 || next > 6) return false;
     this.dayOffset = next;
     try {
       this.refresh();
@@ -152,6 +245,7 @@ export class TonightViewModel {
       const err = e as Error;
       console.error('NightWindow changeNight failed: ' + err.message);
     }
+    return true;
   }
 
   /** 派生值：城市名 */
@@ -167,25 +261,100 @@ export class TonightViewModel {
     this.refresh();
   }
 
+  /** 使用真实定位坐标（区/街道级）算分与查天气，不再强行吸附到 6 个内置城市 */
+  setCustomLocation(name: string, lat: number, lon: number, bortle: number): void {
+    this.cityIndex = -1;
+    this.city = new City(name, lat, lon, bortle);
+    this.refresh();
+  }
+
+  /** 逆地理编码返回更精确的区/街道名后原地更新显示名 */
+  updateCityName(name: string): void {
+    if (name.length > 0) {
+      this.city.name = name;
+    }
+  }
+
   refresh(): void {
     this.result = this.resolve();
     this.weekRows = this.week();
     this.darkHint = nearestDarkSite(this.city.lat, this.city.lon, this.city.bortle);
     this.refScore = this.scoreAt(this.dayOffset - 1);
     const mwDay: DayData = this.dayFor(this.dayOffset);
+    this.currentHourly = this.isAstroOnly ? [] : mwDay.hourly.slice();
+    this.nightTempNote = this.buildTempNote(this.currentHourly);
+    this.airNote = this.isAstroOnly ? '' : this.buildAirNote(mwDay);
     this.mwParts = milkyWayParts(mwDay, this.city, this.ymd);
-    this.mwScore = this.mwParts.total;
+    this.mwScore = this.isAstroOnly ? 0 : this.mwParts.total;
+    this.theme = resolveNightTheme(this.ymd, this.result, this.mwScore);
   }
 
-  /** 七天概览 */
+  /** 夜间气温区间与极简体感提示（§12.1 B9，不进评分） */
+  private buildTempNote(hourly: HourlyWeather[]): string {
+    if (hourly.length === 0) return '';
+    let minT: number = 999;
+    let maxT: number = -999;
+    for (const h of hourly) {
+      if (h.temp < minT) minT = h.temp;
+      if (h.temp > maxT) maxT = h.temp;
+    }
+    if (minT > 900) return '';
+    const lo: number = Math.round(minT);
+    const hi: number = Math.round(maxT);
+    const tip: string = lo <= 0 ? '严寒注意防冻与镜片防结霜'
+      : lo <= 8 ? '夜间较冷，建议加厚外套'
+      : lo <= 16 ? '夜间微凉，备件长袖'
+      : '夜温舒适';
+    return '夜温 ' + lo.toString() + '° — ' + hi.toString() + '°C · ' + tip;
+  }
+
+  /** 和风实时空气质量摘要（仅今夜拿到实测 AQI 时展示，零冗余） */
+  private buildAirNote(d: DayData): string {
+    if (d.aqi < 0) return '';
+    let s: string = '空气 AQI ' + d.aqi.toString();
+    if (d.airCat.length > 0) s += '（' + d.airCat + '）';
+    if (d.pm25 >= 0) s += ' · PM2.5 ' + d.pm25.toString();
+    return s;
+  }
+
+  /** §7.3 无窗口/雨夜出口：找未来 7 天里最近一个有窗口的夜晚 */
+  @Computed
+  get nextAvailableNight(): DayScore | null {
+    if (this.isAstroOnly) return null;
+    let fallback: DayScore | null = null;
+    for (const r of this.weekRows) {
+      if (r.absOffset <= this.dayOffset) continue;
+      if (!r.hasWeather || r.wet || r.windowText === '无窗口' || r.windowText === '有雨' || r.windowText === '仅离线天文') {
+        continue;
+      }
+      if (r.total >= 30) return r;
+      if (fallback === null) fallback = r;
+    }
+    return fallback;
+  }
+
+  /** §5.2 / §5.5 有效肉眼极限星等文案 */
+  @Computed
+  get limitMagText(): string {
+    const mag: number = effectiveLimitMag(this.result.bortle, this.result.moonIllum, this.result.moonAltDeg);
+    return mag.toFixed(1) + ' 等';
+  }
+
+  /** §5.1 月相名称 */
+  @Computed
+  get moonPhaseLabel(): string {
+    return moonPhaseName(this.result.moonAge);
+  }
+
+  /** 七天概览（固定锚定今夜起 0..6 晚，避免切到某晚后列表滑出 7 天预报范围） */
   week(): DayScore[] {
     const out: DayScore[] = [];
     const wdName: string[] = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
-    const base: number[] = [8, 14, 22, 30, 38, 26, 12];
     for (let i = 0; i < 7; i++) {
-      const d: DayData = this.dayFor(i);
+      const absOff: number = i;
+      const d: DayData = this.dayFor(absOff);
       const dt: Date = new Date(TonightViewModel.BASE[0], TonightViewModel.BASE[1] - 1,
-        TonightViewModel.BASE[2] + this.dayOffset + i);
+        TonightViewModel.BASE[2] + absOff);
       const ymd: number[] = [dt.getFullYear(), dt.getMonth() + 1, dt.getDate()];
       let best: ScoreResult | null = null;
       for (const t of DEEP_TARGETS) {
@@ -193,36 +362,51 @@ export class TonightViewModel {
         const r: ScoreResult = scoreFor(d, this.city, t, w, ymd);
         if (best === null || r.total > best.total) best = r;
       }
+      const bestRes: ScoreResult = best === null ? new ScoreResult() : best;
+      const dayTheme: NightTheme = resolveNightTheme(ymd, bestRes, 0);
+      const hasWx: boolean = this.hasRealWeatherAt(absOff);
       const row: DayScore = new DayScore();
+      row.absOffset = absOff;
+      row.hasWeather = hasWx;
       row.label = (dt.getMonth() + 1).toString() + '月' + dt.getDate().toString() + '日';
       row.weekday = wdName[dt.getDay()];
-      row.total = best === null ? 0 : best.total;
-      row.grade = best === null ? '—' : best.grade;
-      row.wet = best !== null && best.wet;
-      row.windowText = (best === null || best.window === null)
-        ? (row.wet ? '有雨' : '无窗口') : best.window.text;
+      row.total = hasWx && best !== null ? best.total : 0;
+      row.grade = hasWx ? (best === null ? '—' : best.grade) : '无预报';
+      row.wet = hasWx && best !== null && best.wet;
+      row.windowText = !hasWx
+        ? '仅离线天文'
+        : ((best === null || best.window === null)
+          ? (row.wet ? '有雨' : '无窗口') : best.window.text);
       row.targetName = best === null ? '' : best.targetName;
+      row.badge = dayTheme.badge;
       out.push(row);
     }
     return out;
   }
 
-  /** 七天汇总文案（低分夜带上最近的暗夜） */
+  /** 异步补全动态暗夜点的真实地名 */
+  setDarkHint(hint: DarkHint | null): void {
+    this.darkHint = hint;
+  }
+
+  /** 七天汇总文案（聚焦七天气象趋势；暗夜推荐统一放在底部专属卡片，不再重复） */
   @Computed
   get weekSummary(): string {
     if (this.weekRows.length === 0) return '';
-    let best: DayScore = this.weekRows[0];
+    let best: DayScore | null = null;
     for (const r of this.weekRows) {
-      if (r.total > best.total) best = r;
+      if (!r.hasWeather) continue;
+      if (best === null || r.total > best.total) best = r;
+    }
+    if (best === null) {
+      return this.weatherDegraded === 'quota'
+        ? '今日气象额度已用完 · 仅展示日期与天象'
+        : '暂无 7 天气象预报 · 仅展示日期与天象';
     }
     if (best.total >= 30) {
       return '本周最佳 ' + best.label + ' · ' + best.total.toString() + ' 分';
     }
-    if (this.darkHint !== null) {
-      return '整周偏弱 · 最近的暗夜 ' + this.darkHint.bearing + ' ' + this.darkHint.km.toString()
-        + ' km ' + this.darkHint.name + '（Bortle ' + this.darkHint.bortle.toString() + '）';
-    }
-    return '整周偏弱 · 建议换观测地';
+    return '整周观测条件偏弱 · 可向周边暗夜区转移';
   }
 
   private demoDayOffset(baseCloud: number): DayData {
@@ -255,7 +439,7 @@ export class TonightViewModel {
   }
 
   resolve(): ScoreResult {
-    const day: DayData = this.dayFor(0);
+    const day: DayData = this.dayFor(this.dayOffset);
     let best: ScoreResult | null = null;
 
     for (const t of DEEP_TARGETS) {

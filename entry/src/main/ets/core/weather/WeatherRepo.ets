@@ -20,6 +20,8 @@ export class WeatherRepo {
   /** 缓存条目上限：每条约 2KB，50 条约 100KB */
   private static readonly MAX_ENTRIES: number = 50;
   private static readonly TTL: number = 30 * 60 * 1000;
+  /** 本地兜底缓存最长有效 24 小时，超期切纯离线天文（不展示隔夜旧预报） */
+  private static readonly STALE_MAX: number = 24 * 60 * 60 * 1000;
   /**
    * 是否允许境外源兜底（历史开关，境外源已移除，保留常量避免改动面过大）。
    */
@@ -107,7 +109,10 @@ export class WeatherRepo {
       arr.push([h.cloud, h.cloudLow, h.cloudMid, h.cloudHigh, h.visibility, h.humidity,
         h.pressure, h.windSpeed, h.windDir, h.precip, h.temp, h.dewPoint].join(','));
     }
-    const head: string[] = [d.date, d.transp.toString(), d.seeing.toString(), d.aod.toString()];
+    const head: string[] = [
+      d.date, d.transp.toString(), d.seeing.toString(), d.aod.toString(),
+      d.aqi.toString(), d.pm25.toString(), d.pm10.toString(), d.airCat
+    ];
     return JSON.stringify({ 'head': head, 'rows': arr });
   }
 
@@ -120,6 +125,10 @@ export class WeatherRepo {
     d.transp = Number(head[1]);
     d.seeing = Number(head[2]);
     d.aod = Number(head[3]);
+    d.aqi = head.length > 4 ? Number(head[4]) : -1;
+    d.pm25 = head.length > 5 ? Number(head[5]) : -1;
+    d.pm10 = head.length > 6 ? Number(head[6]) : -1;
+    d.airCat = head.length > 7 ? head[7] : '';
     for (const r of rows) {
       const f: string[] = r.split(',');
       const h: HourlyWeather = new HourlyWeather();
@@ -210,7 +219,32 @@ export class WeatherRepo {
     await p.flush();
   }
 
-  /** 主入口：拿今夜的天气，失败返回 ok=false 的 bundle */
+  /** 仅读本地新鲜缓存（<30 分钟），供启动秒开 */
+  static async readFresh(ctx: common.Context, lat: number, lon: number,
+    withAir: boolean = true): Promise<WeatherBundle | null> {
+    const k: string = WeatherRepo.key(lat, lon, withAir);
+    const cached: WeatherBundle | null = await WeatherRepo.readCache(ctx, k);
+    if (cached !== null && !cached.stale) return cached;
+    return null;
+  }
+
+  /** 将 168h（/v1/week）拆出的今夜数据直接复用为今夜预报，省掉一次 /v1/wx 上游调用 */
+  static async fromWeekTonight(ctx: common.Context, lat: number, lon: number, day: DayData,
+    ageSec: number, stale: boolean, degraded: string): Promise<WeatherBundle> {
+    const k: string = WeatherRepo.key(lat, lon, true);
+    const updatedAt: number = Date.now() - Math.max(0, ageSec) * 1000;
+    await WeatherRepo.saveCache(ctx, k, day, WeatherSourceKind.QWEATHER, ageSec);
+    const b: WeatherBundle = new WeatherBundle();
+    b.day = day;
+    b.source = '今夜星服务端';
+    b.updatedAt = updatedAt;
+    b.stale = stale;
+    b.degraded = degraded;
+    b.ok = true;
+    return b;
+  }
+
+  /** 主入口：拿今夜的天气，失败按 L2（≤24h 本地缓存）→ L3（纯离线天文，绝不造假分）降级 */
   static async load(ctx: common.Context, lat: number, lon: number,
     forceRefresh: boolean = false, withAir: boolean = true): Promise<WeatherBundle> {
     const k: string = WeatherRepo.key(lat, lon, withAir);
@@ -220,28 +254,36 @@ export class WeatherRepo {
       if (cached !== null && !cached.stale) return cached;
     }
 
-    // L0 今夜星服务端（Key 只在服务端）
+    // L0 今夜星服务端（Key 只在服务端；限额触发时自动返回 24h 陈旧缓存并带 stale/degraded）
     const qw: DayData | null = await ApiSource.wx(lat, lon);
     if (qw !== null) {
+      const updatedAt: number = Date.now() - Math.max(0, ApiSource.lastAgeSec) * 1000;
       await WeatherRepo.saveCache(ctx, k, qw, WeatherSourceKind.QWEATHER, ApiSource.lastAgeSec);
       const b: WeatherBundle = new WeatherBundle();
       b.day = qw;
       b.source = '今夜星服务端';
-      b.updatedAt = Date.now();
+      b.updatedAt = updatedAt;
+      b.stale = ApiSource.lastStale;
+      b.degraded = ApiSource.lastDegraded;
       b.ok = true;
       return b;
     }
 
-    // L2 缓存兜底
+    const reason: string = ApiSource.lastDegraded.length > 0 ? ApiSource.lastDegraded : 'offline';
+
+    // L2 本地缓存兜底（仅 24 小时内有效）
     const stale: WeatherBundle | null = await WeatherRepo.readCache(ctx, k);
-    if (stale !== null) {
+    if (stale !== null && Date.now() - stale.updatedAt <= WeatherRepo.STALE_MAX) {
       stale.stale = true;
-      Logger.info('weather: fallback to cache');
+      stale.degraded = reason;
+      Logger.info('weather: fallback to local cache reason=' + reason);
       return stale;
     }
 
+    // L3 无可用预报：切纯离线天文模式，界面明示，不造假分数
     const none: WeatherBundle = new WeatherBundle();
     none.ok = false;
+    none.degraded = reason;
     none.source = WeatherSourceKind.NONE;
     return none;
   }

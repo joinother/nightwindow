@@ -4,14 +4,23 @@
  */
 import { City, DayData, HourlyWeather, TargetPoint, Window, ScoreResult } from '../data/Models';
 import { airmass, altOf, moonEq, moonAlt, angSep, sunAlt, MoonState } from '../astro/Astro';
+import { outOfChina } from '../geo/Coord';
 
-/** 深空候选目标 */
+/** 全球深空候选目标（兼顾北半球与南半球） */
 export const DEEP_TARGETS: TargetPoint[] = [
   new TargetPoint('仙女座 M31', 0.712, 41.27, 'deep'),
   new TargetPoint('猎户座 M42', 5.588, -5.39, 'deep'),
   new TargetPoint('昴星团 M45', 3.790, 24.11, 'deep'),
-  new TargetPoint('银河中心', 17.761, -29.01, 'deep')
+  new TargetPoint('银河中心', 17.761, -29.01, 'deep'),
+  new TargetPoint('大麦哲伦星云', 5.393, -69.76, 'deep'),
+  new TargetPoint('船底座星云', 10.751, -59.87, 'deep')
 ];
+
+/** 当地近似时区偏移（小时）：中国境内统一 UTC+8，境外按经度推算太阳时区 */
+function tzHoursFor(lat: number, lon: number): number {
+  if (!outOfChina(lat, lon)) return 8;
+  return Math.max(-12, Math.min(12, Math.round(lon / 15.0)));
+}
 
 export const PLANET_SATURN: TargetPoint = new TargetPoint('土星', 23.00, -6.00, 'planet');
 export const MOON_TARGET: TargetPoint = new TargetPoint('月亮', 0, 0, 'moon');
@@ -49,7 +58,7 @@ export function windowFor(day: DayData, city: City, target: TargetPoint, ymd: nu
   for (let i = 0; i < HOURS.length; i++) {
     const hh: number = HOURS[i];
     const dd: number = hh < 12 ? ymd[2] + 1 : ymd[2];
-    const jd: number = julianDayLocal(ymd[0], ymd[1], dd, hh - 8);
+    const jd: number = julianDayLocal(ymd[0], ymd[1], dd, hh - tzHoursFor(city.lat, city.lon));
 
     let alt: number = 0;
     if (target.kind === 'moon') {
@@ -59,7 +68,8 @@ export function windowFor(day: DayData, city: City, target: TargetPoint, ymd: nu
     }
 
     const hw: HourlyWeather | null = hourAtSafe(day, i);
-    let good: boolean = hw !== null && hw.cloud <= 45 && alt > minAlt;
+    // 有明显降水（≥0.3mm/h）的小时不纳入最佳窗口
+    let good: boolean = hw !== null && hw.cloud <= 45 && hw.precip < 0.3 && alt > minAlt;
 
     const sunA: number = sunAlt(jd, city.lat, city.lon);
     const moonUp: boolean = moonAlt(jd, city.lat, city.lon) > 0;
@@ -172,7 +182,7 @@ export function scoreFor(day: DayData, city: City, target: TargetPoint, win: Win
   const midIdx: number = win === null ? 6 : Math.floor((win.start + win.end) / 2);
   const hh: number = HOURS[midIdx];
   const dd: number = hh < 12 ? ymd[2] + 1 : ymd[2];
-  const jd: number = julianDayLocal(ymd[0], ymd[1], dd, hh - 8);
+  const jd: number = julianDayLocal(ymd[0], ymd[1], dd, hh - tzHoursFor(city.lat, city.lon));
 
   const alt: number = target.kind === 'moon' ? moonAlt(jd, city.lat, city.lon)
     : altOf(target.ra, target.dec, jd, city.lat, city.lon);
@@ -200,6 +210,9 @@ export function scoreFor(day: DayData, city: City, target: TargetPoint, win: Win
   const heavyRain: boolean = maxPrecip >= 1.0 || sumPrecip >= 3.0;
   const drizzle: boolean = !heavyRain && sumPrecip > 0.1;
   const wet: boolean = heavyRain;
+  if (wet) {
+    res.window = null;
+  }
 
   const weatherRaw: number = 0.50 * cloudS + 0.18 * transpS + 0.13 * seeingS
     + 0.09 * dewS + 0.10 * windS;
@@ -243,12 +256,17 @@ export function scoreFor(day: DayData, city: City, target: TargetPoint, win: Win
   else if (res.total >= 30) res.grade = '一般';
   else res.grade = '差';
 
-  // 主要限制
-  if (airF < 0.80) {
+  // 主要限制（覆盖降水、光污染、月光、目标高度角与五项气象因子）
+  if (wet) {
+    res.limit = '降水';
+  } else if (airF < 0.80) {
     res.limit = '目标高度角';
   } else {
-    const parts: string[] = ['云量', '通透', '视宁', '露点'];
-    const vals: number[] = [res.cloud, res.transp, res.seeing, res.dew];
+    const parts: string[] = ['云量', '通透度', '视宁度', '露点', '风速', '光污染', '月光'];
+    const vals: number[] = [
+      res.cloud, res.transp, res.seeing, res.dew, res.wind,
+      Math.round(skyBase * 100), Math.round(moonF * 100)
+    ];
     let mi: number = 0;
     for (let i = 1; i < vals.length; i++) if (vals[i] < vals[mi]) mi = i;
     res.limit = parts[mi];
@@ -280,79 +298,68 @@ export class MwTuning {
   static readonly MOON_UP: number = 0.75;
   /** 月亮在地平线下时的满月惩罚 */
   static readonly MOON_DOWN: number = 0.15;
-  /** Bortle 达到此值时银河完全不可见 */
-  static readonly BORTLE_ZERO: number = 9;
-  /** 从 BORTLE_ZERO 往下多少级到满分 */
-  static readonly BORTLE_SPAN: number = 6;
-  /** 云量达到此值时完全不可见（%） */
-  static readonly CLOUD_ZERO: number = 100;
+  /**
+   * 严格对齐设计文档 §5.2 的 Bortle → 银河可见度系数：
+   * B1-2 清晰、B3-4 明显、B5 隐约、B6 极弱需避月、B7-9 不可见（0）。
+   */
+  static readonly BORTLE_CURVE: number[] = [1.00, 0.95, 0.82, 0.62, 0.35, 0.14, 0.00, 0.00, 0.00];
 }
 
-const MW_ANCHORS: TargetPoint[] = [
-  new TargetPoint('银心', 17.761, -29.01, 'deep'),   // 人马座，夏季最亮段
-  new TargetPoint('天鹅座', 20.700, 42.00, 'deep'),  // 北十字，夏季银河
-  new TargetPoint('仙后座', 1.000, 60.00, 'deep'),   // 秋季银河
-  new TargetPoint('猎户座', 5.588, -5.39, 'deep')    // 冬季银河
+class MwAnchor {
+  name: string;
+  ra: number;
+  dec: number;
+  /** 银河各段相对表面亮度权重（银心最亮 1.0，冬季银反中心较暗淡 0.65） */
+  prominence: number;
+
+  constructor(name: string, ra: number, dec: number, prominence: number) {
+    this.name = name;
+    this.ra = ra;
+    this.dec = dec;
+    this.prominence = prominence;
+  }
+}
+
+const MW_ANCHORS: MwAnchor[] = [
+  new MwAnchor('银心', 17.761, -29.01, 1.00),   // 人马座，夏季核心最亮
+  new MwAnchor('船底座', 10.751, -59.87, 0.95), // 南天银河，极亮
+  new MwAnchor('天鹅座', 20.700, 42.00, 0.90),  // 北十字，夏秋银河明亮段
+  new MwAnchor('仙后座', 1.000, 60.00, 0.75),   // 秋季银河
+  new MwAnchor('猎户座', 5.588, -5.39, 0.65)    // 冬季银反中心，对比度明显弱于银心
 ];
 
-export function milkyWayScore(day: DayData, city: City, ymd: number[]): number {
-  let bestAlt: number = -90;
-  let bestIllum: number = 0;
-  let bestMoonUp: boolean = false;
-
-  for (let i = 0; i < HOURS.length; i++) {
-    const hh: number = HOURS[i];
-    const dd: number = hh < 12 ? ymd[2] + 1 : ymd[2];
-    const jd: number = julianDayLocal(ymd[0], ymd[1], dd, hh - 8);
-
-    if (sunAlt(jd, city.lat, city.lon) > -18) continue;   // 天文暮光未结束
-
-    // 取银道面各代表点的最高高度
-    let alt: number = -90;
-    for (const a of MW_ANCHORS) {
-      const v: number = altOf(a.ra, a.dec, jd, city.lat, city.lon);
-      if (v > alt) alt = v;
-    }
-
-    const mj: MoonState = moonEq(jd);
-    const mAlt: number = altOf(mj.ra / 15, mj.dec, jd, city.lat, city.lon);
-    const moonUp: boolean = mAlt > 0;
-    // 选「净可见度最高」的时刻，而不是单纯最高的时刻
-    const weight: number = alt - (moonUp ? 30 : 4) * mj.f;
-
-    if (weight > bestAlt) {
-      bestAlt = weight;
-      bestIllum = mj.f;
-      bestMoonUp = moonUp;
-    }
-  }
-
-  if (bestAlt < -80) return 0;
-  // weight 里含月亮惩罚，还原成纯高度
-  const altOnly: number = bestAlt + (bestMoonUp ? 30 : 4) * bestIllum;
-  if (altOnly <= 0) return 0;
-
-  const altPart: number = Math.max(0, Math.min(1,
-    (altOnly - MwTuning.ALT_MIN) / MwTuning.ALT_SPAN));
-  const moonPart: number = 1 - bestIllum * (bestMoonUp ? MwTuning.MOON_UP : MwTuning.MOON_DOWN);
-  const bortlePart: number = Math.max(0, Math.min(1,
-    (MwTuning.BORTLE_ZERO - city.bortle) / MwTuning.BORTLE_SPAN));
-  let cloudSum: number = 0;
-  for (const h of day.hourly) cloudSum += h.cloud;
-  const avgCloud: number = day.hourly.length > 0 ? cloudSum / day.hourly.length : 100;
-  const cloudPart: number = Math.max(0, 1 - avgCloud / MwTuning.CLOUD_ZERO);
-
-  const v: number = 100 * altPart * moonPart * bortlePart * cloudPart;
-  return Math.round(Math.max(0, Math.min(100, v)));
+function mwBortleFactor(bortle: number): number {
+  const b: number = clamp(bortle, 1, 9);
+  const lo: number = Math.floor(b) - 1;
+  const hi: number = Math.min(8, lo + 1);
+  const frac: number = b - Math.floor(b);
+  return MwTuning.BORTLE_CURVE[lo] * (1 - frac) + MwTuning.BORTLE_CURVE[hi] * frac;
 }
 
-/** 银河指数的四项分解，供数据页解释分数 */
+function effectiveCloudAt(h: HourlyWeather): number {
+  if (h.cloudLow + h.cloudMid + h.cloudHigh > 0) {
+    const low: number = Math.min(100, 0.94 * h.cloudLow);
+    const mid: number = Math.min(100, 0.94 * h.cloudMid);
+    const high: number = Math.min(100, 0.32 * h.cloudHigh);
+    return 100 * (1 - (1 - low / 100) * (1 - mid / 100) * (1 - high / 100));
+  }
+  return h.cloud;
+}
+
+export function milkyWayScore(day: DayData, city: City, ymd: number[]): number {
+  return milkyWayParts(day, city, ymd).total;
+}
+
+/** 银河指数分解（含光害曲线、通透度/AOD、季节亮度与降水否决项），供数据页透明解释 */
 export class MwParts {
-  alt: number = 0;      // 银河带最高高度角（度）
-  altPart: number = 0;
+  alt: number = 0;      // 最佳银河段高度角（度）
+  altPart: number = 0;  // 高度角 × 季节亮度权重
   moonPart: number = 0;
   bortlePart: number = 0;
+  transpPart: number = 1;
   cloudPart: number = 0;
+  precipPart: number = 1;
+  wet: boolean = false;
   moonIllum: number = 0;
   moonUp: boolean = false;
   avgCloud: number = 0;
@@ -361,42 +368,95 @@ export class MwParts {
 
 export function milkyWayParts(day: DayData, city: City, ymd: number[]): MwParts {
   const out: MwParts = new MwParts();
-  let bestWeight: number = -1e9;
+  let bestAstro: number = -1;
   let bestAlt: number = -90;
+  let bestAltPart: number = 0;
+  const nightIndices: number[] = [];
 
   for (let i = 0; i < HOURS.length; i++) {
     const hh: number = HOURS[i];
     const dd: number = hh < 12 ? ymd[2] + 1 : ymd[2];
-    const jd: number = julianDayLocal(ymd[0], ymd[1], dd, hh - 8);
+    const jd: number = julianDayLocal(ymd[0], ymd[1], dd, hh - tzHoursFor(city.lat, city.lon));
     if (sunAlt(jd, city.lat, city.lon) > -18) continue;
+    nightIndices.push(i);
 
-    let alt: number = -90;
-    for (const a of MW_ANCHORS) {
-      const v: number = altOf(a.ra, a.dec, jd, city.lat, city.lon);
-      if (v > alt) alt = v;
-    }
     const mj: MoonState = moonEq(jd);
     const mAlt: number = altOf(mj.ra / 15, mj.dec, jd, city.lat, city.lon);
     const moonUp: boolean = mAlt > 0;
-    const weight: number = alt - (moonUp ? 30 : 4) * mj.f;
-    if (weight > bestWeight) {
-      bestWeight = weight;
-      bestAlt = alt;
-      out.moonIllum = mj.f;
-      out.moonUp = moonUp;
+    const moonPart: number = 1 - mj.f * (moonUp ? MwTuning.MOON_UP : MwTuning.MOON_DOWN);
+
+    for (const a of MW_ANCHORS) {
+      const alt: number = altOf(a.ra, a.dec, jd, city.lat, city.lon);
+      const ap: number = clamp((alt - MwTuning.ALT_MIN) / MwTuning.ALT_SPAN, 0, 1) * a.prominence;
+      const astro: number = ap * moonPart;
+      if (astro > bestAstro) {
+        bestAstro = astro;
+        bestAlt = alt;
+        bestAltPart = ap;
+        out.moonPart = moonPart;
+        out.moonIllum = mj.f;
+        out.moonUp = moonUp;
+      }
     }
   }
 
-  if (bestWeight < -80) return out;
+  if (bestAstro <= 0 || bestAlt <= 0) return out;
   out.alt = bestAlt;
-  out.altPart = Math.max(0, Math.min(1, (bestAlt - MwTuning.ALT_MIN) / MwTuning.ALT_SPAN));
-  out.moonPart = 1 - out.moonIllum * (out.moonUp ? MwTuning.MOON_UP : MwTuning.MOON_DOWN);
-  out.bortlePart = Math.max(0, Math.min(1,
-    (MwTuning.BORTLE_ZERO - city.bortle) / MwTuning.BORTLE_SPAN));
+  out.altPart = bestAltPart;
+  out.bortlePart = mwBortleFactor(city.bortle);
+  // 银河为低对比度面源，大气通透度与气溶胶/雾霾（和风 AQI）直接决定对比度
+  out.transpPart = clamp(day.transp * Math.exp(-0.6 * day.aod), 0, 1);
+
+  // 云量与降水优先按天文夜时段统计，避免黄昏薄云误伤午夜晴窗
+  const seg: HourlyWeather[] = [];
+  if (nightIndices.length > 0 && day.hourly.length > 0) {
+    for (const idx of nightIndices) {
+      const hw: HourlyWeather | null = hourAtSafe(day, idx);
+      if (hw !== null) seg.push(hw);
+    }
+  }
+  const wxSeg: HourlyWeather[] = seg.length > 0 ? seg : day.hourly;
+
   let cloudSum: number = 0;
-  for (const h of day.hourly) cloudSum += h.cloud;
-  out.avgCloud = day.hourly.length > 0 ? cloudSum / day.hourly.length : 100;
-  out.cloudPart = Math.max(0, 1 - out.avgCloud / MwTuning.CLOUD_ZERO);
-  out.total = Math.round(100 * out.altPart * out.moonPart * out.bortlePart * out.cloudPart);
+  let maxPrecip: number = 0;
+  let sumPrecip: number = 0;
+  for (const h of wxSeg) {
+    cloudSum += effectiveCloudAt(h);
+    if (h.precip > maxPrecip) maxPrecip = h.precip;
+    sumPrecip += h.precip;
+  }
+  const heavyRain: boolean = maxPrecip >= 1.0 || sumPrecip >= 3.0;
+  const drizzle: boolean = !heavyRain && sumPrecip > 0.1;
+  out.wet = heavyRain;
+  out.precipPart = heavyRain ? 0 : (drizzle ? 0.7 : 1);
+  out.avgCloud = wxSeg.length > 0 ? clamp(cloudSum / wxSeg.length + CLOUD_BIAS, 0, 100) : 100;
+  out.cloudPart = Math.pow(Math.max(0, 1 - out.avgCloud / 100), 1.35);
+
+  const v: number = 100 * out.altPart * out.moonPart * out.bortlePart
+    * out.transpPart * out.cloudPart * out.precipPart;
+  out.total = Math.round(clamp(v, 0, 100));
   return out;
+}
+
+/** 有效肉眼极限星等（§5.2 Bortle 基准 − §5.5 月光压制） */
+export function effectiveLimitMag(bortle: number, moonIllum: number, moonAltDeg: number): number {
+  const baseTable: number[] = [7.8, 7.3, 6.8, 6.3, 5.8, 5.3, 4.8, 4.3, 3.8];
+  const idx: number = Math.max(0, Math.min(8, Math.round(bortle) - 1));
+  const base: number = baseTable[idx];
+  const altFactor: number = moonAltDeg > 0 ? Math.min(1, moonAltDeg / 35) : 0;
+  const dm: number = (0.35 + 2.6 * Math.pow(Math.max(0, Math.min(1, moonIllum)), 0.7)) * altFactor;
+  return Math.max(1.5, Math.round((base - dm) * 10) / 10);
+}
+
+/** 月龄 → 中文月相名 */
+export function moonPhaseName(age: number): string {
+  const a: number = ((age % 29.53) + 29.53) % 29.53;
+  if (a < 1.2 || a >= 28.3) return '新月';
+  if (a < 6.4) return '蛾眉月';
+  if (a < 8.4) return '上弦月';
+  if (a < 13.6) return '盈凸月';
+  if (a < 15.9) return '满月';
+  if (a < 21.1) return '亏凸月';
+  if (a < 23.1) return '下弦月';
+  return '残月';
 }

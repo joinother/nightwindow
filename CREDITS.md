@@ -4,8 +4,10 @@
 
 | 文件 | 来源 | 作者 | 授权 |
 |---|---|---|---|
-| `entry/src/main/resources/base/media/bg_pillars.jpg` | ESA/Hubble，`heic1501a` | NASA, ESA, and the Hubble Heritage Team (STScI/AURA) | **CC BY 4.0** |
-| `bg_heic0515a.jpg` `bg_heic0604a.jpg` `bg_heic0715a.jpg` `bg_heic0910h.jpg` `bg_heic1105a.jpg` `bg_heic1307a.jpg` | ESA/Hubble（文件名即图源编号） | NASA / ESA / Hubble | **CC BY 4.0** |
+| `bg_pillars.jpg` (`heic1501a`) | ESA/Hubble | NASA, ESA, and the Hubble Heritage Team (STScI/AURA) | **CC BY 4.0** |
+| `bg_heic1608a.jpg` `bg_opo0328a.jpg` `bg_heic2007a.jpg` `bg_heic0506a.jpg` `bg_heic2105a.jpg` `bg_heic1808a.jpg` `bg_heic2017a.jpg` `bg_potw2050a.jpg` | ESA/Hubble（文件名即图源编号） | ESA/Hubble & NASA | **CC BY 4.0** |
+| `bg_eso_milkyway.jpg` (`eso0934a`) | ESO | ESO / S. Brunier | **CC BY 4.0** |
+| `bg_nasa_moonrise.jpg` (`KSC-20240819-PH-JBS01_0009`) `bg_nasa_city.jpg` (`iss040e091231`) | NASA | NASA | **Public Domain** |
 
 原图：<https://esahubble.org/images/heic1501a/>
 

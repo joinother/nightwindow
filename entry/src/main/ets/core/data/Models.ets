@@ -47,6 +47,10 @@ export class DayData {
   @Trace transp: number = 0.72;      // 透明度 0-1
   @Trace seeing: number = 2.1;       // 视宁度 arcsec
   @Trace aod: number = 0.15;         // 气溶胶光学厚度
+  @Trace aqi: number = -1;           // 实时 AQI（-1 表示未返回）
+  @Trace pm25: number = -1;          // PM2.5 μg/m³
+  @Trace pm10: number = -1;          // PM10 μg/m³
+  @Trace airCat: string = '';        // 优 / 良 / 轻度污染 等
 }
 
 /** 观测目标 */

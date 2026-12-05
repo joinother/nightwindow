@@ -15,6 +15,7 @@ export class WeatherBundle {
   @Trace day: DayData = new DayData();
   @Trace source: string = WeatherSourceKind.NONE;
   @Trace updatedAt: number = 0;   // epoch ms
-  @Trace stale: boolean = false;  // 是否来自缓存
+  @Trace stale: boolean = false;  // 是否来自缓存或陈旧兜底
+  @Trace degraded: string = '';   // '' | 'quota' | 'offline'
   @Trace ok: boolean = false;
 }

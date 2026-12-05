@@ -5,6 +5,8 @@ import { WeatherRepo } from '../weather/WeatherRepo';
 import { ApiGridPoint, ApiSource } from '../weather/ApiSource';
 import { CITIES } from '../../viewmodel/TonightViewModel';
 import { ChinaCity, CHINA_CITIES } from './ChinaCities';
+import { ViirsBortle } from './ViirsBortle';
+import { gcj02ToWgs84, LatLon } from '../geo/Coord';
 
 /** 网格上的一个点 */
 @ObservedV2
@@ -13,6 +15,8 @@ export class GridPoint {
   @Trace lon: number = 0;
   @Trace bortle: number = 5;
   @Trace score: number = 0;
+  /** 剔除光污染前的暗夜潜力分（天气 × 月光），用于热力图按像素叠合连续光污染 */
+  @Trace darkScore: number = 0;
   @Trace ok: boolean = false;
   @Trace cloud: number = 0;
   @Trace wind: number = 0;
@@ -36,7 +40,7 @@ function distanceKm(lat1: number, lon1: number, lat2: number, lon2: number): num
  * 等 VIIRS 栅格接入后替换（文档 §6.9 / B11）。
  */
 export class IndexGrid {
-  /** 全国：在给定经纬度范围内铺 n×n 个采样点（用于插值成连续色场） */
+  /** 在给定经纬度范围内铺 n×n 采样点（按视口宽/高最大值覆盖，避免横屏两侧留白） */
   static async buildBounds(ctx: common.Context, latMin: number, latMax: number,
     lonMin: number, lonMax: number, n: number, ymd: number[]): Promise<GridPoint[]> {
     const pts: GridPoint[] = [];
@@ -49,20 +53,32 @@ export class IndexGrid {
         pts.push(p);
       }
     }
-    const grid: ApiGridPoint[] = await ApiSource.grid(
-      (latMin + latMax) / 2, (lonMin + lonMax) / 2,
-      Math.max(100, (latMax - latMin) * 111), n);
+    const centLat: number = (latMin + latMax) / 2;
+    const centLon: number = (lonMin + lonMax) / 2;
+    const latSpanKm: number = (latMax - latMin) * 111;
+    const lonSpanKm: number = (lonMax - lonMin) * 111 * Math.max(0.2, Math.cos(centLat * RAD));
+    const spanKm: number = Math.min(4800, Math.max(100, latSpanKm, lonSpanKm));
+
+    const grid: ApiGridPoint[] = await ApiSource.grid(centLat, centLon, spanKm, n);
     for (let i = 0; i < pts.length; i++) {
       const g: ApiGridPoint | null = i < grid.length ? grid[i] : null;
-      if (g === null || g.day === null) {
+      if (g === null) {
         pts[i].ok = false;
         continue;
       }
-      // 用服务端回传的坐标，避免两端算出的网格错位
+      // 无论该点有无预报，都对齐服务端回传坐标，确保四角地理边界与贴图严格重合
       pts[i].lat = g.lat;
       pts[i].lon = g.lon;
-      const r: ScoreResult = IndexGrid.scoreAt(g.day!, g.lat, g.lon, pts[i].bortle, ymd);
+      const wgs: LatLon = gcj02ToWgs84(g.lat, g.lon);
+      pts[i].bortle = IndexGrid.bortleAt(wgs.lat, wgs.lon, 6);
+      if (g.day === null) {
+        pts[i].ok = false;
+        continue;
+      }
+      const r: ScoreResult = IndexGrid.scoreAt(g.day!, wgs.lat, wgs.lon, pts[i].bortle, ymd);
+      const bF: number = Math.max(0.11, (10 - pts[i].bortle) / 9);
       pts[i].score = r.total;
+      pts[i].darkScore = Math.min(100, r.total / bF);
       pts[i].ok = true;
     }
     return pts;
@@ -130,20 +146,29 @@ export class IndexGrid {
     return out;
   }
 
-  /** 距离 → Bortle 的粗估阶梯 */
-  private static bortleAt(lat: number, lon: number, fallback: number): number {
-    let minD: number = 1e9;
-    for (const c of CITIES) {
+  /** 全球 Bortle 光污染等级：优先查离线 NASA VIIRS 卫星栅格，未就绪时退回 40 城距离粗估 */
+  static bortleAt(lat: number, lon: number, fallback: number): number {
+    const viirs: number = ViirsBortle.bortleInt(lat, lon);
+    if (viirs > 0) return viirs;
+    let bestBortle: number = Math.max(2, fallback - 1);
+    let bestScore: number = 0;
+    for (const c of CHINA_CITIES) {
       const d: number = distanceKm(lat, lon, c.lat, c.lon);
-      if (d < minD) minD = d;
+      if (c.bortle <= 4 && d < 35) return c.bortle;
+      if (c.bortle < 6) continue;
+      let est: number = 3;
+      if (d < 12) est = c.bortle;
+      else if (d < 25) est = Math.max(4, c.bortle - 1);
+      else if (d < 45) est = Math.max(4, c.bortle - 2);
+      else if (d < 75) est = Math.max(3, c.bortle - 3);
+      else if (d < 110) est = Math.max(3, c.bortle - 4);
+      else continue;
+      if (est > bestScore) {
+        bestScore = est;
+        bestBortle = est;
+      }
     }
-    if (minD < 12) return 9;
-    if (minD < 25) return 8;
-    if (minD < 45) return 7;
-    if (minD < 70) return 6;
-    if (minD < 100) return 5;
-    if (minD < 150) return 4;
-    return Math.max(2, fallback - 1);
+    return bestBortle;
   }
 
   /** 一个点的今夜分数（复用正式评分，不是另一套公式） */

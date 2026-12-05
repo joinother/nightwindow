@@ -1,6 +1,7 @@
 import { http } from '@kit.NetworkKit';
 import { DayData, HourlyWeather } from '../data/Models';
 import { Logger } from '../../common/Logger';
+import { ApiAuth } from './ApiAuth';
 
 /** 网格里的一个点 */
 export class ApiGridPoint {
@@ -19,12 +20,22 @@ export class ApiGridPoint {
 class GridEntry {
   ts: number = 0;
   points: ApiGridPoint[] = [];
+  degraded: string = '';
+  stale: boolean = false;
 }
 
 export class ApiSource {
   static readonly BASE: string = 'https://skyinstrument.cn/nw';
   /** 上次取数时上游数据已经放了多久（秒），用来校正本地缓存起点 */
   static lastAgeSec: number = 0;
+  static lastStale: boolean = false;
+  static lastDegraded: string = '';
+  static lastWeekAgeSec: number = 0;
+  static lastWeekStale: boolean = false;
+  static lastWeekDegraded: string = '';
+  static lastGridStale: boolean = false;
+  static lastGridDegraded: string = '';
+  static lastHttpCode: number = 0;
 
   /**
    * 客户端网格缓存。
@@ -37,20 +48,28 @@ export class ApiSource {
   private static readonly GRID_MAX: number = 30;               // 最多留 30 片区域
 
   private static get(path: string): Promise<Record<string, Object> | null> {
+    ApiSource.lastHttpCode = 0;
     const req: http.HttpRequest = http.createHttp();
+    const headers: Record<string, string> = ApiAuth.buildHeaders('GET', path);
     return req.request(ApiSource.BASE + path, {
       method: http.RequestMethod.GET,
-      header: { 'Accept-Encoding': 'identity' },
+      header: headers,
       connectTimeout: 8000,
       readTimeout: 15000
     }).then((res: http.HttpResponse) => {
       req.destroy();
+      ApiSource.lastHttpCode = res.responseCode;
       if (res.responseCode !== 200) {
         Logger.info('api http ' + res.responseCode.toString());
         return null;
       }
+      const raw: string = typeof res.result === 'string' ? res.result : '';
+      if (!ApiAuth.verifyResponse(res.header, raw)) {
+        Logger.error('api response signature rejected for ' + path);
+        return null;
+      }
       try {
-        return JSON.parse(res.result as string) as Record<string, Object>;
+        return JSON.parse(raw) as Record<string, Object>;
       } catch (e) {
         return null;
       }
@@ -61,35 +80,68 @@ export class ApiSource {
     });
   }
 
-  /** hours 数组 → DayData */
-  private static toDay(hours: Record<string, Object>[]): DayData {
-    const d: DayData = new DayData();
-    if (hours.length > 0) {
-      d.date = (hours[0]['t'] as string).substring(0, 10);
+  /** 小时 (0..23) → 夜间槽位下标 (18:00=0 .. 06:00=12)，白天返回 -1 */
+  private static nightSlot(hh: number): number {
+    if (hh >= 18 && hh <= 23) return hh - 18;
+    if (hh >= 0 && hh <= 6) return hh + 6;
+    return -1;
+  }
+
+  private static parseHour(o: Record<string, Object>, slot: number): HourlyWeather {
+    const w: HourlyWeather = new HourlyWeather();
+    w.time = slot;
+    w.cloud = Number(o['c']);
+    w.cloudLow = w.cloud;   // 上游只给总云量，整层按低云处理（保守）
+    w.cloudMid = 0;
+    w.cloudHigh = 0;
+    w.humidity = Number(o['h']);
+    w.temp = Number(o['tp']);
+    w.dewPoint = Number(o['dw']);
+    w.windSpeed = Number(o['ws']);
+    w.windDir = Number(o['wd']);
+    w.precip = Number(o['p']);
+    w.pressure = Number(o['pr']);
+    return w;
+  }
+
+  private static cloneHour(src: HourlyWeather, slot: number): HourlyWeather {
+    const c: HourlyWeather = new HourlyWeather();
+    c.time = slot;
+    c.cloud = src.cloud;
+    c.cloudLow = src.cloudLow;
+    c.cloudMid = src.cloudMid;
+    c.cloudHigh = src.cloudHigh;
+    c.humidity = src.humidity;
+    c.temp = src.temp;
+    c.dewPoint = src.dewPoint;
+    c.windSpeed = src.windSpeed;
+    c.windDir = src.windDir;
+    c.precip = src.precip;
+    c.pressure = src.pressure;
+    return c;
+  }
+
+  /** 将稀疏的 13 个夜间槽位用最近邻补齐，保证下标严格对应 18:00..06:00 */
+  private static finalizeNight(dateStr: string, slots: (HourlyWeather | null)[]): DayData {
+    const out: HourlyWeather[] = [];
+    for (let i = 0; i < 13; i++) {
+      let hit: HourlyWeather | null = slots[i];
+      if (hit === null) {
+        for (let d = 1; d < 13 && hit === null; d++) {
+          if (i + d < 13 && slots[i + d] !== null) hit = slots[i + d];
+          else if (i - d >= 0 && slots[i - d] !== null) hit = slots[i - d];
+        }
+      }
+      out.push(hit !== null ? ApiSource.cloneHour(hit, i) : new HourlyWeather());
     }
+    const d: DayData = new DayData();
+    d.date = dateStr;
+    d.hourly = out;
     let humSum: number = 0;
     let windSum: number = 0;
-    for (let i = 0; i < hours.length; i++) {
-      const o: Record<string, Object> = hours[i];
-      const w: HourlyWeather = new HourlyWeather();
-      w.time = i;
-      w.cloud = Number(o['c']);
-      w.cloudLow = w.cloud;   // 上游只给总云量，整层按低云处理（保守）
-      w.cloudMid = 0;
-      w.cloudHigh = 0;
-      w.humidity = Number(o['h']);
-      w.temp = Number(o['tp']);
-      w.dewPoint = Number(o['dw']);
-      w.windSpeed = Number(o['ws']);
-      w.windDir = Number(o['wd']);
-      w.precip = Number(o['p']);
-      w.pressure = Number(o['pr']);
-      d.hourly.push(w);
-      humSum += w.humidity;
-      windSum += w.windSpeed;
-    }
-    const n: number = Math.max(1, hours.length);
-    // 通透度：服务端暂未回传 AQI，先用湿度粗估，接入空气质量后再替换
+    for (const h of out) { humSum += h.humidity; windSum += h.windSpeed; }
+    const n: number = Math.max(1, out.length);
+    // 通透度基准（先用湿度粗估；接入实时 AQI 后由 applyAir 覆盖）
     const hum: number = humSum / n;
     d.transp = Math.max(0.35, Math.min(1, 1 - Math.max(0, (hum - 70) / 30) * 0.45));
     d.seeing = Math.max(0.8, Math.min(4, 1.2 + (windSum / n) / 12));
@@ -97,19 +149,86 @@ export class ApiSource {
     return d;
   }
 
+  /** 将和风实时空气质量写入 DayData 并校正通透度与 AOD（weight: 今夜 1.0，次夜 0.5） */
+  private static applyAir(d: DayData, airObj: Object | undefined, weight: number): void {
+    if (airObj === undefined || airObj === null || weight <= 0) return;
+    const air: Record<string, Object> = airObj as Record<string, Object>;
+    const aqiVal: number = Number(air['aqi']);
+    if (!Number.isFinite(aqiVal) || aqiVal < 0) return;
+    const pm25Val: number = air['pm25'] !== undefined ? Number(air['pm25']) : -1;
+    const pm10Val: number = air['pm10'] !== undefined ? Number(air['pm10']) : -1;
+    const cat: string = typeof air['cat'] === 'string' ? (air['cat'] as string) : '';
+
+    if (weight >= 0.99) {
+      d.aqi = Math.round(aqiVal);
+      d.pm25 = Number.isFinite(pm25Val) && pm25Val >= 0 ? Math.round(pm25Val) : -1;
+      d.pm10 = Number.isFinite(pm10Val) && pm10Val >= 0 ? Math.round(pm10Val) : -1;
+      d.airCat = cat;
+    }
+
+    let humSum: number = 0;
+    for (const h of d.hourly) humSum += h.humidity;
+    const hum: number = d.hourly.length > 0 ? humSum / d.hourly.length : 60;
+    const realTransp: number = Math.max(0.25, Math.min(1.0,
+      1.0 - Math.min(0.55, aqiVal / 360) - Math.max(0, (hum - 70) / 30) * 0.30));
+    const realAod: number = (Number.isFinite(pm25Val) && pm25Val >= 0)
+      ? Math.max(0.06, Math.min(0.85, 0.06 + (pm25Val / 120) * 0.45))
+      : Math.max(0.06, Math.min(0.85, 0.06 + (aqiVal / 220) * 0.45));
+
+    d.transp = d.transp * (1 - weight) + realTransp * weight;
+    d.aod = d.aod * (1 - weight) + realAod * weight;
+  }
+
+  /** hours 数组 → 对齐到 18:00–06:00 的 DayData（避免白天数据错位进夜间评分） */
+  private static toDay(hours: Record<string, Object>[]): DayData {
+    const slots: (HourlyWeather | null)[] = new Array<HourlyWeather | null>(13).fill(null);
+    let dateStr: string = hours.length > 0 ? ((hours[0]['t'] as string) ?? '').substring(0, 10) : '';
+    let matched: number = 0;
+
+    for (let i = 0; i < hours.length; i++) {
+      const o: Record<string, Object> = hours[i];
+      const t: string = (o['t'] as string) ?? '';
+      if (t.length < 13) continue;
+      const hh: number = Number(t.substring(11, 13));
+      const slot: number = ApiSource.nightSlot(hh);
+      if (slot < 0 || slots[slot] !== null) continue;
+      if (slot <= 5 && t.length >= 10) dateStr = t.substring(0, 10);
+      slots[slot] = ApiSource.parseHour(o, slot);
+      matched++;
+    }
+
+    // 极端情况下无有效时间戳，退回前 13 条
+    if (matched === 0) {
+      for (let i = 0; i < Math.min(13, hours.length); i++) {
+        slots[i] = ApiSource.parseHour(hours[i], i);
+      }
+    }
+    return ApiSource.finalizeNight(dateStr, slots);
+  }
+
   /** 单点天气 */
   static async wx(lat: number, lon: number): Promise<DayData | null> {
     ApiSource.lastAgeSec = 0;
+    ApiSource.lastStale = false;
+    ApiSource.lastDegraded = '';
     const j: Record<string, Object> | null =
-      await ApiSource.get('/v1/wx?lat=' + lat.toFixed(3) + '&lon=' + lon.toFixed(3));
-    if (j === null || j['ok'] !== true) return null;
+      await ApiSource.get('/v1/wx?lat=' + lat.toFixed(3) + '&lon=' + lon.toFixed(3) + '&air=1');
+    if (j === null) {
+      ApiSource.lastDegraded = ApiSource.lastHttpCode === 429 ? 'rate_limited' : 'offline';
+      return null;
+    }
+    ApiSource.lastStale = j['stale'] === true;
+    ApiSource.lastDegraded = typeof j['degraded'] === 'string' ? (j['degraded'] as string) : '';
+    if (j['ok'] !== true) return null;
     const pts: Record<string, Object>[] = j['points'] as Record<string, Object>[];
     if (pts === undefined || pts.length === 0) return null;
     const ageRaw: Object | undefined = pts[0]['age'];
     ApiSource.lastAgeSec = ageRaw === undefined || ageRaw === null ? 0 : Number(ageRaw);
     const hours: Record<string, Object>[] = pts[0]['hours'] as Record<string, Object>[];
     if (hours === undefined || hours === null || hours.length === 0) return null;
-    return ApiSource.toDay(hours);
+    const day: DayData = ApiSource.toDay(hours);
+    ApiSource.applyAir(day, pts[0]['air'], 1.0);
+    return day;
   }
 
   /**
@@ -119,19 +238,32 @@ export class ApiSource {
    * 02:00 的小时归前一天。
    */
   static async week(lat: number, lon: number): Promise<DayData[]> {
+    ApiSource.lastWeekAgeSec = 0;
+    ApiSource.lastWeekStale = false;
+    ApiSource.lastWeekDegraded = '';
     const j: Record<string, Object> | null =
-      await ApiSource.get('/v1/week?lat=' + lat.toFixed(3) + '&lon=' + lon.toFixed(3));
+      await ApiSource.get('/v1/week?lat=' + lat.toFixed(3) + '&lon=' + lon.toFixed(3) + '&air=1');
     const out: DayData[] = [];
-    if (j === null || j['ok'] !== true) return out;
+    if (j === null) {
+      ApiSource.lastWeekDegraded = ApiSource.lastHttpCode === 429 ? 'rate_limited' : 'offline';
+      return out;
+    }
+    ApiSource.lastWeekStale = j['stale'] === true;
+    ApiSource.lastWeekDegraded = typeof j['degraded'] === 'string' ? (j['degraded'] as string) : '';
+    if (j['ok'] !== true) return out;
+    const ageRaw: Object | undefined = j['age'];
+    ApiSource.lastWeekAgeSec = ageRaw === undefined || ageRaw === null ? 0 : Number(ageRaw);
     const hours: Record<string, Object>[] = j['hours'] as Record<string, Object>[];
     if (hours === undefined || hours === null) return out;
 
-    const byDate: Map<string, HourlyWeather[]> = new Map();
+    const byDate: Map<string, (HourlyWeather | null)[]> = new Map();
+    const counts: Map<string, number> = new Map();
     for (const o of hours) {
-      const t: string = o['t'] as string;
+      const t: string = (o['t'] as string) ?? '';
       if (t.length < 13) continue;
       const hh: number = Number(t.substring(11, 13));
-      if (hh > 6 && hh < 18) continue;          // 白天不属于任何一个观测夜
+      const slot: number = ApiSource.nightSlot(hh);
+      if (slot < 0) continue;                   // 白天不属于任何一个观测夜
       let dateStr: string = t.substring(0, 10);
       if (hh <= 6) {
         // 凌晨归到前一天
@@ -141,70 +273,45 @@ export class ApiSource {
           + (d.getMonth() + 1).toString().padStart(2, '0') + '-'
           + d.getDate().toString().padStart(2, '0');
       }
-      let bucket: HourlyWeather[] | undefined = byDate.get(dateStr);
-      if (bucket === undefined) {
-        bucket = [];
-        byDate.set(dateStr, bucket);
+      let slots: (HourlyWeather | null)[] | undefined = byDate.get(dateStr);
+      if (slots === undefined) {
+        slots = new Array<HourlyWeather | null>(13).fill(null);
+        byDate.set(dateStr, slots);
+        counts.set(dateStr, 0);
       }
-      const w: HourlyWeather = new HourlyWeather();
-      w.time = bucket.length;
-      w.cloud = Number(o['c']);
-      w.cloudLow = w.cloud;
-      w.cloudMid = 0;
-      w.cloudHigh = 0;
-      w.humidity = Number(o['h']);
-      w.temp = Number(o['tp']);
-      w.dewPoint = Number(o['dw']);
-      w.windSpeed = Number(o['ws']);
-      w.windDir = Number(o['wd']);
-      w.precip = Number(o['p']);
-      w.pressure = Number(o['pr']);
-      bucket.push(w);
+      if (slots[slot] === null) {
+        slots[slot] = ApiSource.parseHour(o, slot);
+        counts.set(dateStr, (counts.get(dateStr) as number) + 1);
+      }
     }
 
     for (const dateStr of byDate.keys()) {
-      const bucket: HourlyWeather[] = byDate.get(dateStr) as HourlyWeather[];
-      if (bucket.length < 3) continue;
-      // 首夜/末夜可能只有几小时，补齐 13 个槽位（18:00–06:00），
-      // 否则评分按 13 个下标取值会越界
-      while (bucket.length < 13) {
-        const last: HourlyWeather = bucket[bucket.length - 1];
-        const clone: HourlyWeather = new HourlyWeather();
-        clone.time = bucket.length;
-        clone.cloud = last.cloud;
-        clone.cloudLow = last.cloudLow;
-        clone.cloudMid = last.cloudMid;
-        clone.cloudHigh = last.cloudHigh;
-        clone.humidity = last.humidity;
-        clone.temp = last.temp;
-        clone.dewPoint = last.dewPoint;
-        clone.windSpeed = last.windSpeed;
-        clone.windDir = last.windDir;
-        clone.precip = last.precip;
-        clone.pressure = last.pressure;
-        bucket.push(clone);
-      }
-      const d: DayData = new DayData();
-      d.date = dateStr;
-      d.hourly = bucket;
-      let humSum: number = 0;
-      let windSum: number = 0;
-      for (const h of bucket) { humSum += h.humidity; windSum += h.windSpeed; }
-      const n: number = bucket.length;
-      d.transp = Math.max(0.35, Math.min(1, 1 - Math.max(0, (humSum / n - 70) / 30) * 0.45));
-      d.seeing = Math.max(0.8, Math.min(4, 1.2 + (windSum / n) / 12));
-      d.aod = 0.15;
-      out.push(d);
+      const cnt: number = counts.get(dateStr) ?? 0;
+      if (cnt < 3) continue;
+      const slots: (HourlyWeather | null)[] = byDate.get(dateStr) as (HourlyWeather | null)[];
+      out.push(ApiSource.finalizeNight(dateStr, slots));
     }
     out.sort((a: DayData, b: DayData) => a.date < b.date ? -1 : 1);
+    const airObj: Object | undefined = j['air'];
+    if (airObj !== undefined && airObj !== null) {
+      if (out.length > 0) ApiSource.applyAir(out[0], airObj, 1.0);
+      if (out.length > 1) ApiSource.applyAir(out[1], airObj, 0.45);
+    }
     return out;
   }
 
   /** 世界视图：按城市点取数（海面太密会全是 400） */
   static async world(): Promise<ApiGridPoint[]> {
+    ApiSource.lastGridStale = false;
+    ApiSource.lastGridDegraded = '';
     const j: Record<string, Object> | null = await ApiSource.get('/v1/world');
     const out: ApiGridPoint[] = [];
-    if (j === null) return out;
+    if (j === null) {
+      ApiSource.lastGridDegraded = 'offline';
+      return out;
+    }
+    ApiSource.lastGridStale = j['stale'] === true;
+    ApiSource.lastGridDegraded = typeof j['degraded'] === 'string' ? (j['degraded'] as string) : '';
     const pts: Record<string, Object>[] = j['points'] as Record<string, Object>[];
     if (pts === undefined) return out;
     for (const p of pts) {
@@ -234,17 +341,27 @@ export class ApiSource {
       // 命中就刷新顺序，近似 LRU
       ApiSource.gridCache.delete(key);
       ApiSource.gridCache.set(key, hit);
+      ApiSource.lastGridStale = hit.stale;
+      ApiSource.lastGridDegraded = hit.degraded;
       return hit.points;
     }
     console.info('NightWindow gridCache miss ' + key);
+    ApiSource.lastGridStale = false;
+    ApiSource.lastGridDegraded = '';
 
     const path: string = '/v1/grid?lat=' + lat.toFixed(3) + '&lon=' + lon.toFixed(3)
       + '&span=' + Math.round(spanKm).toString() + '&n=' + n.toString();
     const j: Record<string, Object> | null = await ApiSource.get(path);
     const out: ApiGridPoint[] = [];
-    if (j === null) return out;
+    if (j === null) {
+      ApiSource.lastGridDegraded = 'offline';
+      return out;
+    }
+    ApiSource.lastGridStale = j['stale'] === true;
+    ApiSource.lastGridDegraded = typeof j['degraded'] === 'string' ? (j['degraded'] as string) : '';
     const pts: Record<string, Object>[] = j['points'] as Record<string, Object>[];
     if (pts === undefined) return out;
+    let validCount: number = 0;
     for (const p of pts) {
       const g: ApiGridPoint = new ApiGridPoint();
       g.lat = Number(p['lat']);
@@ -252,12 +369,15 @@ export class ApiSource {
       const hours: Record<string, Object>[] = p['hours'] as Record<string, Object>[];
       g.day = (hours === undefined || hours === null || hours.length === 0)
         ? null : ApiSource.toDay(hours);
+      if (g.day !== null) validCount++;
       out.push(g);
     }
-    if (out.length > 0) {
+    if (validCount > 0) {
       const e: GridEntry = new GridEntry();
       e.ts = Date.now();
       e.points = out;
+      e.stale = ApiSource.lastGridStale;
+      e.degraded = ApiSource.lastGridDegraded;
       ApiSource.gridCache.set(key, e);
       // 超出上限时丢掉最早插入的一片
       while (ApiSource.gridCache.size > ApiSource.GRID_MAX) {
