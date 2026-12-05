@@ -77,3 +77,52 @@ test('corrupt storage and failed writes cannot permit upstream work', (context) 
   assert.equal(quota.reserve('24h'), false);
   assert.equal(quota.reason, 'budget_storage_unavailable');
 });
+
+test('monthly hard cap and 80% low-priority grid shedding protect core endpoints', (context) => {
+  const filename = fixture(context);
+  let now = Date.parse('2026-11-30T15:50:00Z'); // 2026-11-30 23:50 Asia/Shanghai
+  const quota = new UpstreamQuota(filename, { daily: 10, monthly: 5, gridShedRatio: 0.8, now: () => now });
+  for (let i = 0; i < 4; i++) {
+    assert.equal(quota.reserve('24h', { priority: 'low' }), true);
+  }
+  // 4/5 = 80%: low-priority grid paused, high-priority single-point still permitted
+  assert.equal(quota.pressure().tier, 'protect');
+  assert.equal(quota.pressure().gridPaused, true);
+  assert.equal(quota.reserve('24h', { priority: 'low' }), false);
+  assert.equal(quota.reason, 'grid_paused');
+  assert.equal(quota.reserve('24h', { priority: 'high' }), true);
+  // 5/5 = 100%: monthly hard cap blocks everything until next month
+  assert.equal(quota.reserve('168h', { priority: 'high' }), false);
+  assert.equal(quota.reason, 'monthly_budget');
+  assert.equal(quota.snapshot().tier, 'exhausted');
+  // Rollover to 2026-12-01 Asia/Shanghai resets monthly budget
+  now += 15 * 60 * 1000;
+  assert.equal(quota.reserve('24h', { priority: 'low' }), true);
+  assert.equal(quota.snapshot().monthCalls, 1);
+  assert.equal(quota.snapshot().dayCalls, 1);
+});
+
+test('low-priority map grids yield at 55% of minute budget so single-point week/wx never starve', () => {
+  let now = Date.parse('2026-12-05T13:00:00Z');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nw-quota-min-'));
+  const quota = new UpstreamQuota(path.join(dir, 'usage.json'), {
+    daily: 1500,
+    monthly: 48000,
+    hourly: 300,
+    minute: 20,
+    now: () => now
+  });
+  // 55% of 20 = 11 calls: low priority succeeds for 11 calls, then yields while high priority keeps working
+  for (let i = 0; i < 11; i++) {
+    assert.equal(quota.reserve('24h', { priority: 'low' }), true);
+  }
+  assert.equal(quota.reserve('24h', { priority: 'low' }), false);
+  assert.equal(quota.reason, 'grid_paused');
+  assert.equal(quota.pressure().gridPaused, true);
+  // High priority /v1/week and /v1/wx still have 9 reserved calls/min
+  for (let i = 0; i < 9; i++) {
+    assert.equal(quota.reserve('168h', { priority: 'high' }), true);
+  }
+  assert.equal(quota.reserve('168h', { priority: 'high' }), false);
+  assert.equal(quota.reason, 'minute_budget');
+});

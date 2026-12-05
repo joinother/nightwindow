@@ -36,7 +36,7 @@ class ExpiringCache {
   }
 }
 
-function createRateLimiter(maxEntries = 4096, now = Date.now) {
+function createRateLimiter(maxEntries = 4096, now = Date.now, limit = 120) {
   const hits = new ExpiringCache(maxEntries, 3600000, false, now);
   return (ip) => {
     let record = hits.get(ip);
@@ -45,7 +45,7 @@ function createRateLimiter(maxEntries = 4096, now = Date.now) {
       if (!hits.set(ip, record)) return false;
     }
     record.count++;
-    return record.count <= 120;
+    return record.count <= limit;
   };
 }
 

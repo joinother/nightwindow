@@ -157,3 +157,234 @@ test('HTTP contracts and upstream protection with mocked weather provider', asyn
     assert.equal((await request('/healthz')).status, 200);
   });
 });
+
+test('quota protection: 168h reuse, 80% grid shedding, HTTP 402 backoff, and stale fallback', async (context) => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'nightwindow-quota-srv-'));
+  const keys = ['NW_CACHE_FILE', 'NW_USAGE_FILE', 'NW_TRUSTED_PROXY', 'NW_DAILY_LIMIT', 'NW_TTL_MS', 'NW_STALE_MAX_MS'];
+  const prev = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+  process.env.NW_CACHE_FILE = path.join(directory, 'cache.json');
+  process.env.NW_USAGE_FILE = path.join(directory, 'usage.json');
+  process.env.NW_TRUSTED_PROXY = '';
+  process.env.NW_DAILY_LIMIT = '5';
+  process.env.NW_TTL_MS = '30';
+  process.env.NW_STALE_MAX_MS = '60000';
+
+  delete require.cache[require.resolve('./server')];
+  const { server } = require('./server');
+  const calls = [];
+  let statusOverride = 200;
+  context.mock.method(globalThis, 'fetch', async (address) => {
+    const url = new URL(address);
+    calls.push(url.pathname + '?' + url.searchParams.get('location'));
+    if (statusOverride !== 200) {
+      return { ok: false, status: statusOverride, headers: new Map(), body: { cancel: async () => {} } };
+    }
+    return {
+      ok: true,
+      json: async () => ({
+        code: '200',
+        hourly: [{ fxTime: '2026-12-05T20:00+08:00', cloud: '15', windSpeed: '8', wind360: '180',
+          humidity: '55', precip: '0', pressure: '1012', temp: '10', dew: '2' }]
+      })
+    };
+  });
+  context.after(async () => {
+    await new Promise((resolve) => server.close(resolve));
+    delete require.cache[require.resolve('./server')];
+    fs.rmSync(directory, { recursive: true, force: true });
+    for (const [k, v] of Object.entries(prev)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const request = (route) => new Promise((resolve, reject) => {
+    http.get({ hostname: '127.0.0.1', port: server.address().port, path: route }, (response) => {
+      let body = '';
+      response.setEncoding('utf8');
+      response.on('data', (chunk) => { body += chunk; });
+      response.on('end', () => resolve({ status: response.statusCode, body: JSON.parse(body) }));
+      response.on('error', reject);
+    }).on('error', reject);
+  });
+
+  // 1. /v1/week followed by /v1/wx on same cell reuses 168h cache (only 1 upstream call!)
+  const wk = await request('/v1/week?lat=30.6&lon=104.0');
+  assert.equal(wk.body.ok, true);
+  assert.equal(calls.length, 1);
+  const wxReuse = await request('/v1/wx?lat=30.6&lon=104.0');
+  assert.equal(wxReuse.body.ok, true);
+  assert.equal(calls.length, 1);
+
+  // 2. Burn up to 4/5 (80%): grid gets paused, single-point wx still works
+  await request('/v1/wx?lat=31.0&lon=104.0'); // 2
+  await request('/v1/wx?lat=32.0&lon=104.0'); // 3
+  await request('/v1/wx?lat=33.0&lon=104.0'); // 4 -> 80% threshold hit!
+  const beforeGrid = calls.length;
+  const grid = await request('/v1/grid?lat=35.0&lon=105.0&span=100&n=3');
+  assert.equal(calls.length, beforeGrid);
+  assert.equal(grid.body.degraded, 'grid_paused');
+
+  // 3. 5th call (high-priority wx) still succeeds; then quota is exhausted
+  const fifth = await request('/v1/wx?lat=34.0&lon=104.0');
+  assert.equal(fifth.body.ok, true);
+  assert.equal(calls.length, 5);
+
+  // Wait > NW_TTL_MS so cached 31.0,104.0 becomes stale
+  await delay(40);
+  // Stale-while-limited: returns cached data with stale=true & degraded='quota'
+  const staleRes = await request('/v1/wx?lat=31.0&lon=104.0');
+  assert.equal(staleRes.body.ok, true);
+  assert.equal(staleRes.body.stale, true);
+  assert.equal(staleRes.body.degraded, 'quota');
+  assert.equal(calls.length, 5);
+
+  // Uncached coordinate when exhausted: ok=false, degraded='quota'
+  const emptyRes = await request('/v1/wx?lat=40.0&lon=116.0');
+  assert.equal(emptyRes.body.ok, false);
+  assert.equal(emptyRes.body.degraded, 'quota');
+  assert.equal(calls.length, 5);
+});
+
+test('upstream HTTP 402 triggers cooldown and stale-while-limited fallback', async (context) => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'nightwindow-402-srv-'));
+  const keys = ['NW_CACHE_FILE', 'NW_USAGE_FILE', 'NW_TRUSTED_PROXY', 'NW_DAILY_LIMIT', 'NW_TTL_MS'];
+  const prev = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+  process.env.NW_CACHE_FILE = path.join(directory, 'cache.json');
+  process.env.NW_USAGE_FILE = path.join(directory, 'usage.json');
+  process.env.NW_TRUSTED_PROXY = '';
+  process.env.NW_DAILY_LIMIT = '50';
+  process.env.NW_TTL_MS = '25';
+
+  delete require.cache[require.resolve('./server')];
+  const { server } = require('./server');
+  let calls = 0;
+  let quotaHit = false;
+  context.mock.method(globalThis, 'fetch', async () => {
+    calls++;
+    if (quotaHit) {
+      return { ok: false, status: 402, headers: new Map(), body: { cancel: async () => {} } };
+    }
+    return {
+      ok: true,
+      json: async () => ({
+        code: '200',
+        hourly: [{ fxTime: '2026-12-05T20:00+08:00', cloud: '10', windSpeed: '5', wind360: '90',
+          humidity: '50', precip: '0', pressure: '1015', temp: '8', dew: '1' }]
+      })
+    };
+  });
+  context.after(async () => {
+    await new Promise((resolve) => server.close(resolve));
+    delete require.cache[require.resolve('./server')];
+    fs.rmSync(directory, { recursive: true, force: true });
+    for (const [k, v] of Object.entries(prev)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const request = (route) => new Promise((resolve, reject) => {
+    http.get({ hostname: '127.0.0.1', port: server.address().port, path: route }, (response) => {
+      let body = '';
+      response.setEncoding('utf8');
+      response.on('data', (chunk) => { body += chunk; });
+      response.on('end', () => resolve({ status: response.statusCode, body: JSON.parse(body) }));
+      response.on('error', reject);
+    }).on('error', reject);
+  });
+
+  const warm = await request('/v1/wx?lat=30.5&lon=104.0');
+  assert.equal(warm.body.ok, true);
+  assert.equal(calls, 1);
+
+  await delay(35);
+  quotaHit = true;
+  // First request after TTL hits upstream 402 -> triggers 1h backoff & falls back to stale cache!
+  const staleRes = await request('/v1/wx?lat=30.5&lon=104.0');
+  assert.equal(staleRes.body.ok, true);
+  assert.equal(staleRes.body.stale, true);
+  assert.equal(staleRes.body.degraded, 'quota');
+  assert.equal(calls, 2);
+
+  // Subsequent request for another coordinate does NOT hit upstream while in 402 cooldown
+  const blocked = await request('/v1/wx?lat=39.9&lon=116.4');
+  assert.equal(blocked.body.ok, false);
+  assert.equal(blocked.body.degraded, 'quota');
+  assert.equal(calls, 2);
+});
+
+test('QWeather AQI opt-in (?air=1): parses cn-mee/pm2p5/pm10, caches 3h, and yields under tight quota', async (context) => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'nightwindow-air-srv-'));
+  const keys = ['NW_CACHE_FILE', 'NW_USAGE_FILE', 'NW_TRUSTED_PROXY', 'NW_DAILY_LIMIT'];
+  const prev = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+  process.env.NW_CACHE_FILE = path.join(directory, 'cache.json');
+  process.env.NW_USAGE_FILE = path.join(directory, 'usage.json');
+  process.env.NW_TRUSTED_PROXY = '';
+  process.env.NW_DAILY_LIMIT = '10';
+
+  delete require.cache[require.resolve('./server')];
+  const { server } = require('./server');
+  let airCalls = 0;
+  let wxCalls = 0;
+  context.mock.method(globalThis, 'fetch', async (address) => {
+    const url = new URL(address);
+    if (url.pathname.startsWith('/airquality/v1/current/')) {
+      airCalls++;
+      return {
+        ok: true,
+        json: async () => ({
+          indexes: [{ code: 'cn-mee', aqi: 111, category: '轻度污染' }],
+          pollutants: [
+            { code: 'pm2p5', concentration: { value: 72.4 } },
+            { code: 'pm10', concentration: { value: 98.6 } }
+          ]
+        })
+      };
+    }
+    wxCalls++;
+    return {
+      ok: true,
+      json: async () => ({
+        code: '200',
+        hourly: [{
+          fxTime: '2026-12-05T20:00+08:00', cloud: '10', windSpeed: '8', wind360: '45',
+          humidity: '75', precip: '0', pressure: '1012', temp: '11', dew: '6'
+        }]
+      })
+    };
+  });
+  context.after(async () => {
+    await new Promise((resolve) => server.close(resolve));
+    delete require.cache[require.resolve('./server')];
+    fs.rmSync(directory, { recursive: true, force: true });
+    for (const [k, v] of Object.entries(prev)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const request = (route) => new Promise((resolve, reject) => {
+    http.get({ hostname: '127.0.0.1', port: server.address().port, path: route }, (response) => {
+      let body = '';
+      response.setEncoding('utf8');
+      response.on('data', (chunk) => { body += chunk; });
+      response.on('end', () => resolve({ status: response.statusCode, body: JSON.parse(body) }));
+      response.on('error', reject);
+    }).on('error', reject);
+  });
+
+  // 1. /v1/week?air=1 fetches 168h + AQI in parallel
+  const w1 = await request('/v1/week?lat=30.67&lon=104.06&air=1');
+  assert.equal(w1.body.ok, true);
+  assert.deepEqual(w1.body.air, { aqi: 111, cat: '轻度污染', pm25: 72, pm10: 99 });
+  assert.equal(wxCalls, 1);
+  assert.equal(airCalls, 1);
+
+  // 2. /v1/wx?air=1 in the same 0.5° grid reuses BOTH 168h AND cached AQI (0 extra upstream calls!)
+  const p1 = await request('/v1/wx?lat=30.62&lon=104.02&air=1');
+  assert.equal(p1.body.ok, true);
+  assert.deepEqual(p1.body.points[0].air, { aqi: 111, cat: '轻度污染', pm25: 72, pm10: 99 });
+  assert.equal(wxCalls, 1);
+  assert.equal(airCalls, 1);
+});

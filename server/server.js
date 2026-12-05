@@ -12,6 +12,7 @@ const { URL } = require('url');
 const { UpstreamQuota } = require('./quota');
 const { ExpiringCache, createRateLimiter, parseTrustedProxy, clientIp,
   readNumber, readCoordinates, createUpstreamScheduler } = require('./limits');
+const { createAuthGuard } = require('./auth');
 
 const PORT = Number(process.env.NW_PORT || 8090);
 const QW_HOST = process.env.QW_HOST || 'mn6hf38tay.re.qweatherapi.com';
@@ -22,6 +23,11 @@ const CACHE_FILE = process.env.NW_CACHE_FILE || '/var/lib/nightwindow/wx-cache.j
 const CACHE_VERSION = 1;
 const TRUSTED_PROXY = parseTrustedProxy(process.env.NW_TRUSTED_PROXY);
 const runUpstream = createUpstreamScheduler();
+const auth = createAuthGuard({
+  reqSecret: process.env.NW_REQ_SECRET || '',
+  authMode: process.env.NW_AUTH_MODE || 'strict',
+  signPrivateKey: process.env.NW_SIGN_PRIVATE_KEY_B64 || process.env.NW_SIGN_PRIVATE_KEY || ''
+});
 
 
 // 世界主要城市/暗夜地（世界视图用；点太密会烧配额，75 个足够铺出格局）
@@ -55,13 +61,18 @@ const WORLD_CITIES = [
 
 const cache = new Map(); // key -> {ts, hours}
 const weekCache = new Map(); // key -> {ts, hours}  7 天逐时，TTL 更长
+const airCache = new Map(); // key -> {ts, air}     空气质量，按 0.5° 格点缓存 3 小时
 const WEEK_TTL = 3 * 60 * 60 * 1000;
+const AIR_TTL = 3 * 60 * 60 * 1000;
+const STALE_MAX_MS = Number(process.env.NW_STALE_MAX_MS || 24 * 60 * 60 * 1000);
 const WEEK_MAX = 60;
+const AIR_MAX = 200;
 const NEG_TTL = 10 * 60 * 1000;
 const negCache = new ExpiringCache(800, NEG_TTL);
-const allow = createRateLimiter();
+const IP_HOURLY_LIMIT = Number(process.env.NW_IP_HOURLY_LIMIT || 120);
+const allow = createRateLimiter(4096, Date.now, IP_HOURLY_LIMIT);
 
-/** 启动时把上次落盘的缓存读回来，重启不再冷启动 */
+/** 启动时把上次落盘的缓存读回来（保留 24h 内条目用于限额兜底） */
 function loadCache() {
   try {
     const obj = JSON.parse(fs.readFileSync(CACHE_FILE, 'utf8'));
@@ -70,8 +81,14 @@ function loadCache() {
     let n = 0;
     for (const k of Object.keys(obj.items)) {
       const v = obj.items[k];
-      const ttl = k.startsWith('w:') ? WEEK_TTL : TTL_MS;
-      if (v && typeof v.ts === 'number' && Array.isArray(v.hours) && now - v.ts < ttl) {
+      if (!v || typeof v.ts !== 'number' || now - v.ts >= STALE_MAX_MS) continue;
+      if (k.startsWith('a:') && v.air && typeof v.air === 'object') {
+        if (airCache.size >= AIR_MAX) continue;
+        airCache.set(k, { ts: v.ts, air: v.air });
+        n++;
+        continue;
+      }
+      if (Array.isArray(v.hours)) {
         const target = k.startsWith('w:') ? weekCache : cache;
         const maximum = k.startsWith('w:') ? WEEK_MAX : MAX_KEYS;
         if (target.size >= maximum) continue;
@@ -94,17 +111,20 @@ function scheduleSave() {
   if (typeof saveTimer.unref === 'function') saveTimer.unref();
 }
 
-/** 原子写：先写 .tmp 再 rename，进程被杀也不会留半个文件 */
+/** 原子写：先写 .tmp 再 rename，进程被杀也不会留半个文件（保留 24h 供限额降级兜底） */
 function saveNow() {
   try {
     fs.mkdirSync(path.dirname(CACHE_FILE), { recursive: true });
     const items = {};
     const now = Date.now();
     for (const [k, v] of cache) {
-      if (now - v.ts < TTL_MS) items[k] = { ts: v.ts, hours: v.hours };
+      if (now - v.ts < STALE_MAX_MS) items[k] = { ts: v.ts, hours: v.hours };
     }
     for (const [k, v] of weekCache) {
-      if (now - v.ts < WEEK_TTL) items[k] = { ts: v.ts, hours: v.hours };
+      if (now - v.ts < STALE_MAX_MS) items[k] = { ts: v.ts, hours: v.hours };
+    }
+    for (const [k, v] of airCache) {
+      if (now - v.ts < STALE_MAX_MS) items[k] = { ts: v.ts, air: v.air };
     }
     const tmp = CACHE_FILE + '.tmp';
     fs.writeFileSync(tmp, JSON.stringify({ v: CACHE_VERSION, saved: now, items }), 'utf8');
@@ -137,34 +157,118 @@ function simplify(h) {
 }
 
 
-// ---- 上游（和风天气）调用计数：用于观察免费额度余量 ----
+// ---- 上游（和风天气）调用计数：月度 48k 硬顶（免费 50k 留 2k 安全垫）+ 80% 保护主页 ----
 const QW_USAGE_FILE = process.env.NW_USAGE_FILE || '/var/lib/nightwindow/qw-usage.json';
 const quota = new UpstreamQuota(QW_USAGE_FILE, {
-  daily: Number(process.env.NW_DAILY_LIMIT || 2000),
+  daily: Number(process.env.NW_DAILY_LIMIT || 1500),
+  monthly: Number(process.env.NW_MONTHLY_LIMIT || 48000),
   hourly: Number(process.env.NW_HOURLY_LIMIT || 200),
-  minute: Number(process.env.NW_MINUTE_LIMIT || 90)
+  minute: Number(process.env.NW_MINUTE_LIMIT || 90),
+  gridShedRatio: Number(process.env.NW_GRID_SHED_RATIO || 0.8)
 });
 
-async function fetchPoint(lat, lon) {
-  if (!supportedCoordinates(lat, lon)) return null;
-  const key = round05(lat) + ',' + round05(lon);
-  const hit = cache.get(key);
-  const now = Date.now();
-  if (hit && now - hit.ts < TTL_MS) {
-    // LRU：命中就移到末尾，避免热门条目被冷门挤掉
-    cache.delete(key);
-    cache.set(key, hit);
-    return { hours: hit.hours, ts: hit.ts };
-  }
-  if (negCache.get(key)) return null;
-
-  return runUpstream(key, () => requestPoint(lat, lon, key));
+function effectiveTtlMs() {
+  const p = quota.pressure();
+  if (p.exhausted) return TTL_MS;
+  if (p.ratio >= 0.8) return TTL_MS * 6;
+  if (p.ratio >= 0.6) return TTL_MS * 2;
+  return TTL_MS;
 }
 
-async function requestPoint(lat, lon, key) {
+function effectiveWeekTtlMs() {
+  const p = quota.pressure();
+  if (p.exhausted) return WEEK_TTL;
+  if (p.ratio >= 0.8) return WEEK_TTL * 2;
+  return WEEK_TTL;
+}
+
+function slice24hFromWeek(hours, nowMs) {
+  if (!Array.isArray(hours) || hours.length <= 24) return hours;
+  let start = 0;
+  for (let i = 0; i < hours.length; i++) {
+    const t = Date.parse(hours[i].t);
+    if (Number.isFinite(t) && t >= nowMs - 3600000) {
+      start = i;
+      break;
+    }
+  }
+  const sliced = hours.slice(start, start + 24);
+  return sliced.length > 0 ? sliced : hours.slice(0, 24);
+}
+
+function degradedFromReason(reason) {
+  if (reason === 'grid_paused') return 'grid_paused';
+  if (reason === 'daily_budget' || reason === 'monthly_budget' || reason === 'hourly_budget'
+    || reason === 'minute_budget' || reason === 'upstream_cooldown' || reason === 'upstream_quota') {
+    return 'quota';
+  }
+  return '';
+}
+
+function pickStalePoint(key, now) {
+  const hit = cache.get(key);
+  const wHit = weekCache.get('w:' + key);
+  const cOk = hit && (now - hit.ts < STALE_MAX_MS);
+  const wOk = wHit && (now - wHit.ts < STALE_MAX_MS);
+  if (cOk && wOk) {
+    return hit.ts >= wHit.ts
+      ? { hours: hit.hours, ts: hit.ts }
+      : { hours: slice24hFromWeek(wHit.hours, now), ts: wHit.ts };
+  }
+  if (cOk) return { hours: hit.hours, ts: hit.ts };
+  if (wOk) return { hours: slice24hFromWeek(wHit.hours, now), ts: wHit.ts };
+  return null;
+}
+
+async function fetchPoint(lat, lon, { priority = 'high' } = {}) {
+  if (!supportedCoordinates(lat, lon)) return null;
+  const key = round05(lat) + ',' + round05(lon);
+  const now = Date.now();
+  const ttl = effectiveTtlMs();
+
+  // 1. 命中 24h 新鲜缓存
+  const hit = cache.get(key);
+  if (hit && now - hit.ts < ttl) {
+    cache.delete(key);
+    cache.set(key, hit);
+    return { hours: hit.hours, ts: hit.ts, stale: false, degraded: '' };
+  }
+
+  // 2. 复用同网格的 168h 新鲜缓存（省一半首页上游调用）
+  const wHit = weekCache.get('w:' + key);
+  if (wHit && now - wHit.ts < effectiveWeekTtlMs()) {
+    weekCache.delete('w:' + key);
+    weekCache.set('w:' + key, wHit);
+    return { hours: slice24hFromWeek(wHit.hours, now), ts: wHit.ts, stale: false, degraded: '' };
+  }
+
+  const staleHit = pickStalePoint(key, now);
+
+  // 3. 额度 ≥ 80% 时，低优先级热力图/全球视图直接走缓存，不碰上游
+  if (priority === 'low' && quota.pressure().gridPaused) {
+    if (staleHit) return { hours: staleHit.hours, ts: staleHit.ts, stale: true, degraded: 'grid_paused' };
+    return { hours: null, ts: 0, stale: false, degraded: 'grid_paused' };
+  }
+
+  if (negCache.get(key)) {
+    if (staleHit) return { hours: staleHit.hours, ts: staleHit.ts, stale: true, degraded: '' };
+    return null;
+  }
+
+  const got = await runUpstream(key, () => requestPoint(lat, lon, key, priority));
+  if (got && got.hours) return { hours: got.hours, ts: got.ts, stale: false, degraded: '' };
+
+  const degraded = degradedFromReason(got && got.blocked);
+  if (staleHit) {
+    return { hours: staleHit.hours, ts: staleHit.ts, stale: true, degraded: degraded || 'stale' };
+  }
+  return degraded ? { hours: null, ts: 0, stale: false, degraded } : null;
+}
+
+async function requestPoint(lat, lon, key, priority = 'high') {
   const now = Date.now();
   const loc = round05(lon).toFixed(2) + ',' + round05(lat).toFixed(2);
-  if (!quota.reserve('24h')) return null;
+  if (!quota.reserve('24h', { priority })) return { blocked: quota.reason };
   const url = 'https://' + QW_HOST + '/v7/weather/24h?location=' + loc + '&key=' + QW_KEY;
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(), 8000);
@@ -172,17 +276,33 @@ async function requestPoint(lat, lon, key) {
     const res = await fetch(url, { signal: ac.signal, headers: { 'Accept-Encoding': 'identity' } });
     if (!res.ok) {
       if (res.body) await res.body.cancel();
+      if (res.status === 402) {
+        quota.backoff(res.headers?.get('retry-after'), 3600000);
+        log('upstream quota 402');
+        return { blocked: 'upstream_quota' };
+      }
+      if (res.status === 429) {
+        quota.backoff(res.headers?.get('retry-after'));
+        return { blocked: 'upstream_cooldown' };
+      }
       // 400 = 和风不支持该坐标（海面/境外），属正常，短期不再重试
       negCache.set(key, true);
-      if (res.status === 429) quota.backoff(res.headers?.get('retry-after'));
-      else log('upstream http', res.status);
+      log('upstream http', res.status);
       return null;
     }
     const body = await res.json();
     if (body.code !== '200' || !Array.isArray(body.hourly)) {
+      if (body.code === '402') {
+        quota.backoff(null, 3600000);
+        log('upstream quota code 402');
+        return { blocked: 'upstream_quota' };
+      }
+      if (body.code === '429') {
+        quota.backoff();
+        return { blocked: 'upstream_cooldown' };
+      }
       negCache.set(key, true);
-      if (body.code === '429') quota.backoff();
-      else log('upstream code', body.code);
+      log('upstream code', body.code);
       return null;
     }
     const hours = body.hourly.map(simplify);
@@ -204,24 +324,35 @@ async function requestPoint(lat, lon, key) {
   }
 }
 
-/** 7 天逐时（168 小时）：一天更新几次就够，缓存 3 小时 */
+/** 7 天逐时（168 小时）：一天更新几次就够，缓存 3 小时，超额时 24h 陈旧缓存兜底 */
 async function fetchWeek(lat, lon) {
   const key = 'w:' + round05(lat) + ',' + round05(lon);
   const now = Date.now();
   const hit = weekCache.get(key);
-  if (hit && now - hit.ts < WEEK_TTL) {
+  if (hit && now - hit.ts < effectiveWeekTtlMs()) {
     weekCache.delete(key);
     weekCache.set(key, hit);
-    return { hours: hit.hours, ts: hit.ts };
+    return { hours: hit.hours, ts: hit.ts, stale: false, degraded: '' };
   }
-  if (negCache.get(key)) return null;
-  return runUpstream(key, () => requestWeek(lat, lon, key));
+  const staleHit = (hit && now - hit.ts < STALE_MAX_MS) ? { hours: hit.hours, ts: hit.ts } : null;
+  if (negCache.get(key)) {
+    if (staleHit) return { hours: staleHit.hours, ts: staleHit.ts, stale: true, degraded: '' };
+    return null;
+  }
+  const got = await runUpstream(key, () => requestWeek(lat, lon, key));
+  if (got && got.hours) return { hours: got.hours, ts: got.ts, stale: false, degraded: '' };
+
+  const degraded = degradedFromReason(got && got.blocked);
+  if (staleHit) {
+    return { hours: staleHit.hours, ts: staleHit.ts, stale: true, degraded: degraded || 'stale' };
+  }
+  return degraded ? { hours: null, ts: 0, stale: false, degraded } : null;
 }
 
 async function requestWeek(lat, lon, key) {
   const now = Date.now();
   const loc = round05(lon).toFixed(2) + ',' + round05(lat).toFixed(2);
-  if (!quota.reserve('168h')) return null;
+  if (!quota.reserve('168h', { priority: 'high' })) return { blocked: quota.reason };
   const url = 'https://' + QW_HOST + '/v7/weather/168h?location=' + loc + '&key=' + QW_KEY;
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(), 12000);
@@ -229,15 +360,31 @@ async function requestWeek(lat, lon, key) {
     const res = await fetch(url, { signal: ac.signal, headers: { 'Accept-Encoding': 'identity' } });
     if (!res.ok) {
       if (res.body) await res.body.cancel();
+      if (res.status === 402) {
+        quota.backoff(res.headers?.get('retry-after'), 3600000);
+        log('week quota 402');
+        return { blocked: 'upstream_quota' };
+      }
+      if (res.status === 429) {
+        quota.backoff(res.headers?.get('retry-after'));
+        return { blocked: 'upstream_cooldown' };
+      }
       negCache.set(key, true);
-      if (res.status === 429) quota.backoff(res.headers?.get('retry-after'));
       log('week http', res.status);
       return null;
     }
     const body = await res.json();
     if (body.code !== '200' || !Array.isArray(body.hourly)) {
+      if (body.code === '402') {
+        quota.backoff(null, 3600000);
+        log('week quota code 402');
+        return { blocked: 'upstream_quota' };
+      }
+      if (body.code === '429') {
+        quota.backoff();
+        return { blocked: 'upstream_cooldown' };
+      }
       negCache.set(key, true);
-      if (body.code === '429') quota.backoff();
       log('week code', body.code);
       return null;
     }
@@ -259,12 +406,116 @@ async function requestWeek(lat, lon, key) {
   }
 }
 
+function simplifyAir(body) {
+  if (!body || !Array.isArray(body.indexes) || body.indexes.length === 0) return null;
+  const idx = body.indexes.find((x) => x && x.code === 'cn-mee')
+    || body.indexes.find((x) => x && x.code === 'qaqi')
+    || body.indexes[0];
+  if (!idx || !Number.isFinite(Number(idx.aqi))) return null;
+  const out = {
+    aqi: Math.round(Number(idx.aqi)),
+    cat: typeof idx.category === 'string' ? idx.category : ''
+  };
+  if (Array.isArray(body.pollutants)) {
+    for (const p of body.pollutants) {
+      if (!p || !p.concentration || !Number.isFinite(Number(p.concentration.value))) continue;
+      if (p.code === 'pm2p5') out.pm25 = Math.round(Number(p.concentration.value));
+      else if (p.code === 'pm10') out.pm10 = Math.round(Number(p.concentration.value));
+    }
+  }
+  return out;
+}
+
+function effectiveAirTtlMs() {
+  const p = quota.pressure();
+  if (p.exhausted) return AIR_TTL;
+  if (p.ratio >= 0.8) return AIR_TTL * 2;
+  return AIR_TTL;
+}
+
+/** 空气质量实况（和风 /airquality/v1/current）：0.5° 格点缓存 3 小时，低优先级不挤占核心天气额度 */
+async function fetchAir(lat, lon) {
+  if (!supportedCoordinates(lat, lon)) return null;
+  const key = 'a:' + round05(lat) + ',' + round05(lon);
+  const now = Date.now();
+  const hit = airCache.get(key);
+  if (hit && now - hit.ts < effectiveAirTtlMs()) {
+    airCache.delete(key);
+    airCache.set(key, hit);
+    return hit.air;
+  }
+  const staleAir = (hit && now - hit.ts < STALE_MAX_MS) ? hit.air : null;
+  if (quota.pressure().gridPaused || negCache.get(key)) {
+    return staleAir;
+  }
+  const got = await runUpstream(key, () => requestAir(lat, lon, key));
+  return (got && got.air) ? got.air : staleAir;
+}
+
+async function requestAir(lat, lon, key) {
+  const now = Date.now();
+  const rLat = round05(lat).toFixed(2);
+  const rLon = round05(lon).toFixed(2);
+  if (!quota.reserve('air', { priority: 'low' })) return null;
+  const url = 'https://' + QW_HOST + '/airquality/v1/current/' + rLat + '/' + rLon + '?key=' + QW_KEY;
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), 6000);
+  try {
+    const res = await fetch(url, { signal: ac.signal, headers: { 'Accept-Encoding': 'identity' } });
+    if (!res.ok) {
+      if (res.body) await res.body.cancel();
+      if (res.status === 402) {
+        quota.backoff(res.headers?.get('retry-after'), 3600000);
+        log('air quota 402');
+      } else if (res.status === 429) {
+        quota.backoff(res.headers?.get('retry-after'));
+      } else {
+        negCache.set(key, true);
+        log('air http', res.status);
+      }
+      return null;
+    }
+    const body = await res.json();
+    const air = simplifyAir(body);
+    if (!air) {
+      negCache.set(key, true);
+      return null;
+    }
+    while (airCache.size >= AIR_MAX) {
+      const oldest = airCache.keys().next().value;
+      if (oldest === undefined) break;
+      airCache.delete(oldest);
+    }
+    airCache.set(key, { ts: now, air });
+    scheduleSave();
+    return { air, ts: now };
+  } catch (e) {
+    negCache.set(key, true);
+    log('air fail', e.name);
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function handleWeek(u) {
   const { lat, lon } = readCoordinates(u.searchParams);
-  const got = await fetchWeek(lat, lon);
-  if (!got) return { ok: false, points: [] };
+  const wantAir = u.searchParams.get('air') === '1';
+  const [got, air] = await Promise.all([
+    fetchWeek(lat, lon),
+    wantAir ? fetchAir(lat, lon) : Promise.resolve(null)
+  ]);
+  if (!got || !got.hours) {
+    const body = { ok: false, points: [] };
+    if (got && got.degraded) body.degraded = got.degraded;
+    return body;
+  }
   const age = Math.max(0, Math.round((Date.now() - got.ts) / 1000));
-  return { ok: true, age, hours: got.hours };
+  const body = { ok: true, age, hours: got.hours };
+  if (air) body.air = air;
+  if (got.stale) body.stale = true;
+  if (got.degraded) body.degraded = got.degraded;
+  return body;
 }
 
 function buildGrid(lat, lon, spanKm, n) {
@@ -302,61 +553,88 @@ async function handleGrid(u) {
     const slice = keys.slice(i, i + CONC);
     await Promise.all(slice.map(async (k) => {
       const p = uniq.get(k);
-      const got = await fetchPoint(p.lat, p.lon);
+      const got = await fetchPoint(p.lat, p.lon, { priority: 'low' });
       if (got) out.set(k, got);
     }));
   }
 
   const nowMs = Date.now();
   let oldestSec = 0;
+  let anyStale = false;
+  let degraded = '';
   const points = pts.map((p) => {
     const got = supportedCoordinates(p.lat, p.lon)
       ? out.get(round05(p.lat) + ',' + round05(p.lon)) || null : null;
-    const age = got ? Math.max(0, Math.round((nowMs - got.ts) / 1000)) : null;
+    if (got && got.stale) anyStale = true;
+    if (got && got.degraded && !degraded) degraded = got.degraded;
+    const hasHours = !!(got && got.hours);
+    const age = hasHours ? Math.max(0, Math.round((nowMs - got.ts) / 1000)) : null;
     if (age !== null && age > oldestSec) oldestSec = age;
     return {
       lat: Number(p.lat.toFixed(4)),
       lon: Number(p.lon.toFixed(4)),
       age,
-      hours: got ? got.hours : null
+      hours: hasHours ? got.hours : null
     };
   });
   const ok = points.filter((p) => p.hours).length;
-  return { ok: ok > 0, okPoints: ok, total: points.length, span, n, oldestAge: oldestSec, points };
+  const body = { ok: ok > 0, okPoints: ok, total: points.length, span, n, oldestAge: oldestSec, points };
+  if (anyStale) body.stale = true;
+  if (degraded) body.degraded = degraded;
+  return body;
 }
 
 async function handleWorld() {
   const out = [];
+  let anyStale = false;
+  let degraded = '';
   const CONC = 8;
   for (let i = 0; i < WORLD_CITIES.length; i += CONC) {
     const slice = WORLD_CITIES.slice(i, i + CONC);
     const rows = await Promise.all(slice.map(async ([name, lat, lon]) => {
-      const got = await fetchPoint(lat, lon);
-      const age = got ? Math.max(0, Math.round((Date.now() - got.ts) / 1000)) : null;
-      return { name, lat, lon, age, hours: got ? got.hours : null };
+      const got = await fetchPoint(lat, lon, { priority: 'low' });
+      if (got && got.stale) anyStale = true;
+      if (got && got.degraded && !degraded) degraded = got.degraded;
+      const hasHours = !!(got && got.hours);
+      const age = hasHours ? Math.max(0, Math.round((Date.now() - got.ts) / 1000)) : null;
+      return { name, lat, lon, age, hours: hasHours ? got.hours : null };
     }));
     for (const r of rows) out.push(r);
   }
   const ok = out.filter((p) => p.hours).length;
-  return { ok: ok > 0, okPoints: ok, total: out.length, points: out };
+  const body = { ok: ok > 0, okPoints: ok, total: out.length, points: out };
+  if (anyStale) body.stale = true;
+  if (degraded) body.degraded = degraded;
+  return body;
 }
 
 async function handleWx(u) {
   const { lat, lon } = readCoordinates(u.searchParams);
-  const got = await fetchPoint(lat, lon);
-  const age = got ? Math.max(0, Math.round((Date.now() - got.ts) / 1000)) : null;
-  return { ok: !!got, oldestAge: age ?? 0, points: [{ lat, lon, age, hours: got ? got.hours : null }] };
+  const wantAir = u.searchParams.get('air') === '1';
+  const [got, air] = await Promise.all([
+    fetchPoint(lat, lon, { priority: 'high' }),
+    wantAir ? fetchAir(lat, lon) : Promise.resolve(null)
+  ]);
+  const hasHours = !!(got && got.hours);
+  const age = hasHours ? Math.max(0, Math.round((Date.now() - got.ts) / 1000)) : null;
+  const pt = { lat, lon, age, hours: hasHours ? got.hours : null };
+  if (air) pt.air = air;
+  const body = { ok: hasHours, oldestAge: age ?? 0, points: [pt] };
+  if (got && got.stale) body.stale = true;
+  if (got && got.degraded) body.degraded = got.degraded;
+  return body;
 }
 
 const server = http.createServer(async (req, res) => {
   const ip = clientIp(req, TRUSTED_PROXY);
-  const send = (code, obj) => {
+  const send = (code, obj, sign = false) => {
     const s = JSON.stringify(obj);
-    res.writeHead(code, {
+    const extraHeaders = sign ? auth.signResponse(s) : {};
+    res.writeHead(code, Object.assign({
       'Content-Type': 'application/json; charset=utf-8',
       'Cache-Control': 'no-store',
       'Content-Length': Buffer.byteLength(s)
-    });
+    }, extraHeaders));
     res.end(s);
   };
 
@@ -364,13 +642,15 @@ const server = http.createServer(async (req, res) => {
     const u = new URL(req.url, 'http://x');
     if (u.pathname === '/healthz') {
       return send(200, { ok: true, up: process.uptime(),
-      qw: quota.snapshot() });
+        auth: auth.status(), qw: quota.snapshot() });
     }
+    const authRes = auth.verifyRequest(req, u.pathname + u.search);
+    if (!authRes.ok) return send(401, { ok: false, error: authRes.error });
     if (!allow(ip)) return send(429, { ok: false, error: 'rate_limited' });
-    if (u.pathname === '/v1/wx') return send(200, await handleWx(u));
-    if (u.pathname === '/v1/grid') return send(200, await handleGrid(u));
-    if (u.pathname === '/v1/world') return send(200, await handleWorld());
-    if (u.pathname === '/v1/week') return send(200, await handleWeek(u));
+    if (u.pathname === '/v1/wx') return send(200, await handleWx(u), true);
+    if (u.pathname === '/v1/grid') return send(200, await handleGrid(u), true);
+    if (u.pathname === '/v1/world') return send(200, await handleWorld(), true);
+    if (u.pathname === '/v1/week') return send(200, await handleWeek(u), true);
     send(404, { ok: false, error: 'not_found' });
   } catch (e) {
     send(400, { ok: false, error: e.message });
