@@ -1,0 +1,193 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>今夜星 (Night Window) 隐私政策</title>
+  <style>
+    :root {
+      color-scheme: dark light;
+      --bg: #0b0e14;
+      --card: #121722;
+      --border: rgba(255, 255, 255, 0.12);
+      --text: #e6ebf5;
+      --muted: #9aa4b6;
+      --accent: #7cc4ff;
+      --ok: #7be082;
+    }
+    @media (prefers-color-scheme: light) {
+      :root {
+        --bg: #f6f8fb;
+        --card: #ffffff;
+        --border: rgba(15, 23, 42, 0.12);
+        --text: #141b26;
+        --muted: #526075;
+        --accent: #1d6fd6;
+        --ok: #1f8a3c;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 28px 16px 56px;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "HarmonyOS Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif;
+      line-height: 1.72;
+      font-size: 15px;
+    }
+    main {
+      max-width: 820px;
+      margin: 0 auto;
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 18px;
+      padding: 32px 28px;
+    }
+    h1 { margin: 0 0 12px; font-size: 26px; line-height: 1.3; }
+    h2 {
+      margin: 28px 0 10px;
+      padding-top: 16px;
+      border-top: 1px solid var(--border);
+      font-size: 18px;
+    }
+    p { margin: 10px 0; }
+    ul { margin: 8px 0 12px; padding-left: 20px; }
+    li { margin: 6px 0; }
+    .meta {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px 18px;
+      font-size: 13px;
+      color: var(--muted);
+      margin-bottom: 18px;
+    }
+    .summary {
+      padding: 14px 16px;
+      border-radius: 12px;
+      border: 1px solid var(--border);
+      background: rgba(124, 196, 255, 0.08);
+      margin: 14px 0 20px;
+      font-size: 14px;
+    }
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.9em;
+      padding: 1px 5px;
+      border-radius: 5px;
+      background: rgba(127, 127, 127, 0.16);
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 12px 0 16px;
+      font-size: 13.5px;
+    }
+    th, td {
+      border: 1px solid var(--border);
+      padding: 9px 10px;
+      text-align: left;
+      vertical-align: top;
+    }
+    th { background: rgba(127, 127, 127, 0.10); }
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    @media (max-width: 600px) {
+      main { padding: 22px 16px; }
+      h1 { font-size: 22px; }
+      table { font-size: 12.5px; }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>今夜星 (Night Window) 隐私政策</h1>
+    <div class="meta">
+      <span><strong>版本：</strong>1.0</span>
+      <span><strong>更新与生效日期：</strong>2026-12-07</span>
+      <span><strong>包名：</strong><code>com.skyinstrument.nightwindow</code></span>
+    </div>
+
+    <div class="summary">
+      今夜星是一款开源夜空观星指数应用（客户端 GPL-3.0 / 服务端 AGPL-3.0）。核心天文历算与全球 NASA VIIRS 光污染估算均在设备本地离线完成。本应用<strong>不需要注册账号，不采集设备唯一标识，不接入第三方广告、统计或商业推送 SDK，不建立用户画像，不涉及个人信息跨境传输</strong>。
+    </div>
+
+    <h2>1. 观测位置与地理编码</h2>
+    <ul>
+      <li><strong>用途与权限：</strong>按需申请 <code>ohos.permission.APPROXIMATELY_LOCATION</code>（模糊位置）与 <code>ohos.permission.LOCATION</code>（精确位置），用于自动确定观测点、地图显示当前位置与规划前往暗夜地点的驾车路线起点。</li>
+      <li><strong>获取时机与控制：</strong>仅在您主动点击定位、地图定位按钮或在「隐私与权限管理」中授权时申请；拒绝后仍可手动搜索或拖动地图选点。不后台持续定位，不记录位置轨迹。</li>
+      <li><strong>传输边界：</strong>观测点保存在本机沙箱；拉取天气时服务端（<code>skyinstrument.cn/nw</code>）先将查询坐标按 <code>0.5°</code>（约 55 km）量化后再向境内气象上游请求公共格点预报，不落盘个人位置历史。</li>
+    </ul>
+
+    <h2>2. 日历提醒</h2>
+    <ul>
+      <li><strong>用途与权限：</strong>仅在您主动点击「加提醒」时按需申请 <code>ohos.permission.READ_CALENDAR</code> 与 <code>ohos.permission.WRITE_CALENDAR</code>，将今夜最佳观星窗口写入系统日历并防重复添加。</li>
+      <li><strong>边界：</strong>不读取、分析或上传您日历中的其他个人日程；提醒仅保存于系统日历中，您可随时编辑或删除。</li>
+    </ul>
+
+    <h2>3. 设备重力传感器</h2>
+    <p>前台浏览主界面时读取重力传感器（<code>GRAVITY</code>）用于星空背景视差，进入后台自动停止；数据仅在本机内存实时计算，不存储、不上传。</p>
+
+    <h2>4. 联网服务与境内气象代理</h2>
+    <table>
+      <thead>
+        <tr><th>触发场景</th><th>发送内容</th><th>接收方与位置</th><th>数据边界</th></tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>查询单点/一周天气与地图气象网格（<code>/nw/v1/wx</code>、<code>/v1/week</code>、<code>/v1/grid</code>）</td>
+          <td>观测点或视口坐标与签名头（无账号、无设备号）</td>
+          <td><code>skyinstrument.cn</code>（阿里云中国上海）→ 和风天气（中国境内）</td>
+          <td>服务端量化至 <code>0.5°</code> 公共格点缓存，不关联用户</td>
+        </tr>
+        <tr>
+          <td>主动提交夜间实况反馈且开启「帮助改进观星指数」（<code>POST /nw/v1/feedback</code>）</td>
+          <td>粗化至 <code>0.1°</code>（约 11 km）坐标、日期、小时、预报与实况云量档位</td>
+          <td><code>skyinstrument.cn</code>（阿里云中国上海）</td>
+          <td>反馈记录不存 IP、无账号、无设备 ID，随时可关闭</td>
+        </tr>
+        <tr>
+          <td>暗夜选点地图、关键词搜地点、单次反地理编码、端内驾车路线</td>
+          <td>视野坐标、关键词、起终点与语言</td>
+          <td>华为地图服务（Map Kit / Site Kit / Navi，中国境内）</td>
+          <td>见<a href="https://developer.huawei.com/consumer/cn/doc/harmonyos-guides/map-personal-privacy" target="_blank" rel="noopener">华为地图服务个人隐私说明</a></td>
+        </tr>
+      </tbody>
+    </table>
+
+    <h2>5. 夜间实况天空校准与匿名共享</h2>
+    <p>夜间（18:00–06:59）点选当前天空云况后，记录保存在设备本地用于 50 km 内跨 3 个不同夜晚的本地云量偏差校准，可随时重置清除。仅当您开启「帮助改进观星指数」开关时，才会将 <code>0.1°</code> 粗化坐标与云量偏差匿名上传至 <code>skyinstrument.cn/nw/v1/feedback</code>；关闭开关后绝不上传。</p>
+
+    <h2>6. 外部导航跳转</h2>
+    <p>点击「导航」时，仅通过声明的 <code>querySchemes</code>（<code>amapuri</code>、<code>baidumap</code>、<code>qqmap</code>）调用 <code>bundleManager.canOpenLink</code> 判断对应地图软件是否可用，不扫描已安装应用列表。跳转仅传递您选定的目的地名称与坐标。</p>
+
+    <h2>7. 权限清单</h2>
+    <table>
+      <thead>
+        <tr><th>权限</th><th>类型</th><th>用途</th><th>拒绝或关闭后的影响</th></tr>
+      </thead>
+      <tbody>
+        <tr><td><code>APPROXIMATELY_LOCATION</code> / <code>LOCATION</code></td><td>用户授权</td><td>自动定位观测点、地图蓝点、路线起点</td><td>改用手动搜索或拖动地图选点</td></tr>
+        <tr><td><code>READ_CALENDAR</code> / <code>WRITE_CALENDAR</code></td><td>用户授权</td><td>点击「加提醒」写入最佳观星窗口并去重</td><td>无法写日历提醒，其余功能正常</td></tr>
+        <tr><td><code>INTERNET</code> / <code>GET_NETWORK_INFO</code></td><td>系统基础</td><td>获取天气、在线地图、断网自动降级离线</td><td>离线天文历算与光污染估算不受影响</td></tr>
+      </tbody>
+    </table>
+
+    <h2>8. 本地存储、保留期限与我们不做的事</h2>
+    <ul>
+      <li><strong>本地存储：</strong>观测点、收藏、语言偏好、近 30 天本地校准记录、天气缓存与桌面卡片快照仅存于应用私有沙箱，清除应用数据或卸载即删除。</li>
+      <li><strong>服务端保留：</strong>气象请求仅短期公共格点缓存；Web 访问日志（阿里云中国上海）按日轮转保留 180 天，仅用于安全防护与排障，不与匿名反馈关联。</li>
+      <li><strong>我们不做：</strong>不注册账号、不采集 IMEI/OAID/MAC/SN/UDID、不接广告/统计/推送 SDK、不读通讯录/相册/相机/麦克风/剪贴板、不做用户画像、不出售或向无关第三方共享信息。</li>
+    </ul>
+
+    <h2>9. 您的权利与联系方式</h2>
+    <p>您可随时在应用内「右下角 <code>i</code> → 隐私与权限管理」查看位置、日历等授权状态，一键申请或前往系统应用权限页调整与撤回，并可随时关闭匿名反馈或清除本地校准记录。本应用不面向 14 周岁以下儿童专门提供服务。</p>
+    <ul>
+      <li><strong>开发者：</strong>杨杰轩</li>
+      <li><strong>隐私联系邮箱：</strong><a href="mailto:1134873571@qq.com">1134873571@qq.com</a>（15 个工作日内回复）</li>
+      <li><strong>备案号：</strong>新ICP备2026008516号-3A</li>
+      <li><strong>开源与反馈：</strong><a href="https://github.com/joinother/nightwindow" target="_blank" rel="noopener">github.com/joinother/nightwindow</a></li>
+    </ul>
+  </main>
+</body>
+</html>

@@ -4,7 +4,7 @@
     "type": "entry",
     "description": "$string:module_desc",
     "mainElement": "EntryAbility",
-    "deviceTypes": ["phone", "tablet"],
+    "deviceTypes": ["phone", "tablet", "2in1"],
     "deliveryWithInstall": true,
     "installationFree": false,
     "pages": "$profile:main_pages",
@@ -43,7 +43,14 @@
       }
     ],
     "metadata": [
-      { "name": "ohos.arkui.UIMaterial.state", "value": "enable" }
+      { "name": "ohos.arkui.UIMaterial.state", "value": "enable" },
+      { "name": "appgallery_privacy_hosted", "value": "1" },
+      /* 华为应用市场标准化隐私声明托管链接（AGC agreementId=2100264120744993216）：
+         后续在 AGC 更新隐私政策生成新 agreementId 时需同步更新此值并重新打包。 */
+      {
+        "name": "appgallery_privacy_link_privacy_statement",
+        "value": "https://agreement-drcn.hispace.dbankcloud.cn/index.html?lang=zh&agreementId=2100264120744993216"
+      }
     ],
     "querySchemes": [
       "amapuri",

@@ -18,10 +18,13 @@ import { PlaceCandidate, PlaceSearch } from '../core/map/PlaceSearch';
 import { MapNavigation, PlannedRoute, NaviAppOption } from '../core/map/MapNavigation';
 import { ApiGridPoint, ApiSource } from '../core/weather/ApiSource';
 import { Logger } from '../common/Logger';
+import { PermissionCenter, PermissionSnapshot } from '../common/PermissionCenter';
+import { PrivacyService, PrivacyStatus } from '../common/PrivacyService';
 import { ScoreGauge } from '../view/ScoreGauge';
 import { AnimatedScoreText, SmoothFadeText, HeroChip } from '../view/AnimatedScoreText';
 import { NightCloudChart } from '../view/NightCloudChart';
 import { MoonPhaseView } from '../view/MoonPhaseView';
+import { PrivacyCenterView } from '../view/PrivacyCenterView';
 import { common, Want, bundleManager } from '@kit.AbilityKit';
 import { display, window, curves } from '@kit.ArkUI';
 import { sensor } from '@kit.SensorServiceKit';
@@ -40,7 +43,12 @@ import { abilityAccessCtrl, Permissions } from '@kit.AbilityKit';
 struct Index {
   // —— 弹层与地图状态（V2：@Local）——
   @Local showSheet: boolean = false;
+  @Local sheetPage: string = 'main'; // 'main' | 'permissions' | 'privacy'
+  @Local permSnap: PermissionSnapshot = new PermissionSnapshot();
+  @Local privacyStatus: PrivacyStatus = new PrivacyStatus();
+  @Local permEpoch: number = 0;
   @Local showMap: boolean = false;
+  private privacyServicesStarted: boolean = false;
   @Local langEpoch: number = 0;
   @Local curLang: LangCode = 'zh-Hans';
   @Local curLangPref: LangPref = 'auto';
@@ -88,6 +96,7 @@ struct Index {
   @Local viewportH: number = 0;
   @Local scrollProgress: number = 0; // 0 = 停在首屏海报，1 = 已滚入七天预报
   private scroller: Scroller = new Scroller();
+  private sheetScroller: Scroller = new Scroller();
 
   // —— 下拉刷新 ——
   @Local refreshing: boolean = false;
@@ -335,6 +344,7 @@ struct Index {
    *  - 若 /v1/week 未含今夜或失败，再走 WeatherRepo.load（/v1/wx → 24h 本地缓存 → L3 离线天文）。
    */
   private async loadAllWeather(force: boolean): Promise<void> {
+    if (!PrivacyService.isAllowed(this.privacyStatus)) return;
     const seq: number = ++this.weatherReqSeq;
     const lat: number = this.vm.city.lat;
     const lon: number = this.vm.city.lon;
@@ -418,6 +428,7 @@ struct Index {
   }
 
   private async flushFeedback(): Promise<void> {
+    if (!PrivacyService.isAllowed(this.privacyStatus)) return;
     try {
       const ctx: common.Context = getContext(this) as common.Context;
       await FeedbackUploader.flush(ctx, this.vm.city.lat, this.vm.city.lon, '1.0.0');
@@ -2098,8 +2109,137 @@ struct Index {
     }
   }
 
+  /** 启动须在隐私同意后才能运行的联网、定位与重力传感器服务（幂等，只启动一次） */
+  private startPrivacyGatedServices(): void {
+    if (this.privacyServicesStarted) return;
+    this.privacyServicesStarted = true;
+    this.bindTilt();
+    this.flushFeedback();
+    this.loadAllWeather(false);
+    this.autoLocateIfGranted();
+  }
+
+  /** 刷新权限快照与华为官方隐私托管状态 */
+  private refreshPermissionsAndPrivacy(forcePrivacy: boolean): void {
+    this.permSnap = PermissionCenter.checkAll();
+    this.privacyStatus = PrivacyService.queryStatus(forcePrivacy);
+    this.permEpoch++;
+  }
+
+  /** 收到华为应用市场隐私弹框签署状态变更事件 */
+  private onPrivacyStateEvent(agreed: boolean): void {
+    this.refreshPermissionsAndPrivacy(true);
+    if (agreed || PrivacyService.isAllowed(this.privacyStatus)) {
+      this.startPrivacyGatedServices();
+    }
+  }
+
+  /** 打开右下角 i 抽屉（同步刷新权限与隐私状态） */
+  private openDataSheet(page: string = 'main'): void {
+    this.sheetPage = page;
+    this.refreshPermissionsAndPrivacy(false);
+    this.showSheet = true;
+  }
+
+  /** 权限中心：申请或管理位置权限 */
+  private async handleCenterRequestLocation(): Promise<void> {
+    const ctx: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
+    const beforeGranted: boolean = this.permSnap.locationGranted;
+    this.permSnap = await PermissionCenter.requestLocation(ctx);
+    this.permEpoch++;
+    if (this.permSnap.locationGranted) {
+      if (!beforeGranted) {
+        this.showHint(this.tr('perm_toast_loc_ok'));
+      }
+      this.autoLocateIfGranted();
+    }
+  }
+
+  /** 权限中心：申请或管理日历权限 */
+  private async handleCenterRequestCalendar(): Promise<void> {
+    const ctx: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
+    const beforeGranted: boolean = this.permSnap.calendarGranted;
+    this.permSnap = await PermissionCenter.requestCalendar(ctx);
+    this.permEpoch++;
+    if (this.permSnap.calendarGranted && !beforeGranted) {
+      this.showHint(this.tr('perm_toast_cal_ok'));
+    }
+  }
+
+  /** 权限中心：打开系统应用权限设置页 */
+  private async handleOpenSystemSettings(): Promise<void> {
+    const ctx: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
+    const ok: boolean = await PermissionCenter.openSystemAppSettings(ctx);
+    if (ok) {
+      this.showHint(this.tr('perm_toast_sys_open'));
+    }
+  }
+
+  /** 权限中心：主动拉起华为官方标准化隐私弹框重新同意 */
+  private async handleRequestPrivacyConsent(): Promise<void> {
+    const ctx: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
+    this.privacyStatus = await PrivacyService.requestConsent(ctx);
+    this.permEpoch++;
+    if (PrivacyService.isAllowed(this.privacyStatus)) {
+      this.showHint(this.tr('perm_toast_consent_ok'));
+      this.startPrivacyGatedServices();
+    }
+  }
+
+  /** 权限中心：浏览器打开华为官方托管隐私全文 */
+  private handleOpenHostedPrivacy(): void {
+    const ctx: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
+    PrivacyService.openPrivacyUrl(ctx, this.privacyStatus.statementUrl);
+  }
+
+  /** 权限中心：弹原生确认框后撤回华为官方隐私同意并退出应用 */
+  private promptRevokePrivacyConsent(): void {
+    try {
+      this.getUIContext().showAlertDialog({
+        title: this.tr('perm_revoke_dialog_title'),
+        message: this.tr('perm_revoke_dialog_msg'),
+        autoCancel: true,
+        alignment: DialogAlignment.Center,
+        primaryButton: {
+          value: this.tr('perm_revoke_cancel'),
+          fontColor: '#CCCCCC',
+          action: () => {}
+        },
+        secondaryButton: {
+          value: this.tr('perm_revoke_confirm'),
+          fontColor: '#FF6B6B',
+          action: () => {
+            this.executeRevokePrivacyConsent();
+          }
+        }
+      });
+    } catch (e) {
+      this.executeRevokePrivacyConsent();
+    }
+  }
+
+  private executeRevokePrivacyConsent(): void {
+    const ctx: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
+    if (this.tiltBound) {
+      try { sensor.off(sensor.SensorId.GRAVITY); } catch (e) {}
+      this.tiltBound = false;
+    }
+    this.shareStats = false;
+    FeedbackUploader.setShare(ctx, false);
+    const revoked: boolean = PrivacyService.revokeConsent();
+    if (!revoked) {
+      this.showHint(this.tr('perm_revoke_failed'));
+      return;
+    }
+    this.privacyServicesStarted = false;
+    this.showSheet = false;
+    ctx.terminateSelf().catch((err: BusinessError) => {
+      Logger.error('terminateSelf after revoke failed code=' + err.code.toString());
+    });
+  }
+
   aboutToAppear(): void {
-    const ctx: common.Context = getContext(this) as common.Context;
+    const ctx: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
     this.curLang = I18n.init(ctx);
     this.curLangPref = I18n.pref();
     this.lastSysLangEpoch = AppStorage.get<number>('sysLangEpoch') ?? 0;
@@ -2108,10 +2248,8 @@ struct Index {
     this.vm.refresh();
     this.syncThemeBg(false);
     this.applySafeInsets();
-    this.bindTilt();
     this.applyLearnedBias();
-    this.flushFeedback();
-    // 异步解码全球离线 NASA VIIRS 光污染栅格（266KB，~30ms），就绪后立即用真实卫星 Bortle 与动态暗夜搜索重算
+    // 异步解码全球离线 NASA VIIRS 光污染栅格（266KB，~30ms），纯离线数据，不受隐私联网门禁阻断
     ViirsBortle.init(ctx).then((ready: boolean) => {
       if (ready) {
         const realBortle: number = IndexGrid.bortleAt(this.vm.city.lat, this.vm.city.lon, this.vm.city.bortle);
@@ -2122,15 +2260,35 @@ struct Index {
       }
     });
     this.loadFavorites();
-    this.loadAllWeather(false);
-    this.autoLocateIfGranted();
     this.loadSharePref();
     this.updateClock();
     if (this.minuteTimer > 0) clearInterval(this.minuteTimer);
     this.minuteTimer = setInterval(() => { this.tickMinute(); }, 60000);
+
+    // 接入华为官方隐私管理服务（@kit.AppGalleryKit）：未签署前严禁发起联网、定位与重力传感器监听
+    PrivacyService.subscribeStateChange(ctx, (agreed: boolean) => {
+      this.onPrivacyStateEvent(agreed);
+    });
+    this.refreshPermissionsAndPrivacy(true);
+    if (PrivacyService.isAllowed(this.privacyStatus)) {
+      this.startPrivacyGatedServices();
+    } else if (this.privacyStatus.hosted && this.privacyStatus.requireResign) {
+      // 托管协议版本更新时主动拉起官方标准化隐私弹框重新征询
+      this.handleRequestPrivacyConsent();
+    }
   }
 
   onPageShow(): void {
+    const prevLocGranted: boolean = this.permSnap.locationGranted;
+    this.refreshPermissionsAndPrivacy(true);
+    if (PrivacyService.isAllowed(this.privacyStatus)) {
+      if (!this.privacyServicesStarted) {
+        this.startPrivacyGatedServices();
+      } else if (!prevLocGranted && this.permSnap.locationGranted) {
+        this.autoLocateIfGranted();
+      }
+    }
+
     const sysEpoch: number = AppStorage.get<number>('sysLangEpoch') ?? 0;
     if (sysEpoch !== this.lastSysLangEpoch) {
       this.lastSysLangEpoch = sysEpoch;
@@ -2160,6 +2318,7 @@ struct Index {
   }
 
   aboutToDisappear(): void {
+    PrivacyService.unsubscribeStateChange();
     if (this.minuteTimer > 0) { clearInterval(this.minuteTimer); this.minuteTimer = -1; }
     if (this.idleTimer > 0) { clearTimeout(this.idleTimer); this.idleTimer = -1; }
     if (this.gridFetchTimer > 0) { clearTimeout(this.gridFetchTimer); this.gridFetchTimer = -1; }
@@ -2303,8 +2462,12 @@ struct Index {
       preferType: SheetType.BOTTOM,
       height: SheetSize.LARGE,
       detents: [SheetSize.MEDIUM, SheetSize.LARGE],
+      scrollSizeMode: ScrollSizeMode.CONTINUOUS,
       dragBar: true,
-      backgroundColor: '#121212'
+      backgroundColor: '#121212',
+      onDisappear: () => {
+        this.sheetPage = 'main';
+      }
     })
   }
 
@@ -2369,7 +2532,7 @@ struct Index {
             .borderWidth(0.5)
             .borderColor('#38FFFFFF')
             .margin({ top: 5 })
-            .onClick(() => { this.showSheet = true; })
+            .onClick(() => { this.openDataSheet('main'); })
         }
       }
       .alignItems(HorizontalAlign.Center)
@@ -2559,7 +2722,7 @@ struct Index {
           .alignItems(HorizontalAlign.Start)
           .width('100%')
           .margin({ top: this.isMini ? 8 : 12 })
-          .onClick(() => { this.showSheet = true; })
+          .onClick(() => { this.openDataSheet('main'); })
         }
       }
       .alignItems(HorizontalAlign.Start)
@@ -2608,7 +2771,7 @@ struct Index {
         right: (this.isMini ? 12 : 24) + this.insetRight,
         bottom: (this.isMini ? 12 : 52) + this.insetBottom
       })
-      .onClick(() => { this.showSheet = true; })
+      .onClick(() => { this.openDataSheet('main'); })
 
       // 右下角版权署名（窄屏/小窗下收进 ⓘ 详情页，避免与底栏「未来七天」重叠）
       if (!this.isCompact) {
@@ -3462,11 +3625,12 @@ struct Index {
     .height('100%')
   }
 
-  /** 右下角 i 按钮的统一抽屉：今夜天象与数据拆解 + 原「我的」设置与关于 */
+  /** 右下角 i 按钮的统一抽屉：底层主滚动流保持原滚动位置，二级「隐私与权限」独立层平滑侧滑推入 */
   @Builder
   DataSheet() {
-    Scroll() {
-      Column() {
+    Stack() {
+      Scroll(this.sheetScroller) {
+        Column() {
         // 命中天象 / 节气时置顶展示
         if (this.vm.theme.title.length > 0) {
           Column() {
@@ -3950,11 +4114,13 @@ struct Index {
           .padding({ top: 4, bottom: 8 })
         }
         SheetActionRow({
-          title: this.tr('feedback_title'),
-          value: this.shareStats ? this.tr('feedback_on') : this.tr('feedback_off'),
+          title: this.tr('perm_center_title'),
+          value: this.trf('perm_summary_val', this.permSnap.grantedSensitiveCount.toString()),
           onTap: () => {
-            this.shareStats = !this.shareStats;
-            this.toggleShare(this.shareStats);
+            this.refreshPermissionsAndPrivacy(true);
+            this.getUIContext().animateTo({ duration: 220, curve: Curve.EaseOut }, () => {
+              this.sheetPage = 'permissions';
+            });
           }
         })
         SheetActionRow({
@@ -3972,18 +4138,63 @@ struct Index {
           value: '新ICP备2026008516号-3A',
           onTap: () => { this.openBeianLink(); }
         })
+        }
+        .width('100%')
+        .padding({
+          left: this.isMini ? 16 : 24,
+          right: this.isMini ? 16 : 24,
+          top: 44,
+          bottom: 40
+        })
       }
       .width('100%')
-      .padding({
-        left: this.isMini ? 16 : 24,
-        right: this.isMini ? 16 : 24,
-        top: 44,
-        bottom: 40
+      .height('100%')
+      .scrollBar(BarState.Off)
+      .nestedScroll({
+        scrollForward: NestedScrollMode.PARENT_FIRST,
+        scrollBackward: NestedScrollMode.SELF_FIRST
       })
+
+      if (this.sheetPage !== 'main') {
+        PrivacyCenterView({
+          activeTab: this.sheetPage,
+          curLang: this.curLang,
+          isMini: this.isMini,
+          permSnap: this.permSnap,
+          privacyStatus: this.privacyStatus,
+          permEpoch: this.permEpoch,
+          shareStats: this.shareStats,
+          fbCount: this.fbCount,
+          onBack: () => {
+            this.getUIContext().animateTo({ duration: 180, curve: Curve.EaseIn }, () => {
+              this.sheetPage = 'main';
+            });
+          },
+          onTabChange: (tab: string) => {
+            this.sheetPage = tab;
+            this.refreshPermissionsAndPrivacy(false);
+          },
+          onRequestLocation: () => { this.handleCenterRequestLocation(); },
+          onRequestCalendar: () => { this.handleCenterRequestCalendar(); },
+          onOpenSystemSettings: () => { this.handleOpenSystemSettings(); },
+          onToggleShare: (val: boolean) => {
+            this.shareStats = val;
+            this.toggleShare(val);
+          },
+          onClearCalibration: () => { this.resetFeedbackCalibration(); },
+          onRequestPrivacyConsent: () => { this.handleRequestPrivacyConsent(); },
+          onOpenHostedPrivacy: () => { this.handleOpenHostedPrivacy(); },
+          onRevokePrivacy: () => { this.promptRevokePrivacyConsent(); }
+        })
+          .transition(
+            TransitionEffect.OPACITY.animation({ duration: 180, curve: Curve.EaseOut })
+              .combine(TransitionEffect.translate({ x: 32 }).animation({ duration: 220, curve: Curve.EaseOut }))
+          )
+      }
     }
     .width('100%')
     .height('100%')
-    .scrollBar(BarState.Off)
+    .clip(true)
   }
 
   @Builder
