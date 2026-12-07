@@ -9,6 +9,7 @@
  */
 import { solarTermOf, moonPhaseEvent } from './Astro';
 import { ScoreResult } from '../data/Models';
+import { I18n } from '../../common/I18n';
 
 /** 背景资源索引（与 Index.ets 的 bgList 严格同序） */
 export class BgSlot {
@@ -235,13 +236,16 @@ export function resolveNightTheme(ymd: number[], result: ScoreResult, mwScore: n
   const phase: string = moonPhaseEvent(y, m, d);
   const term: string = solarTermOf(y, m, d);
 
+  const termLoc: string = term.length > 0 ? I18n.solarTermName(term) : '';
+
   // P0: 罕见/重点天象
   if (evt !== null) {
     out.bgIndex = evt.bgIndex;
     out.priority = 0;
-    out.badge = term.length > 0 ? (evt.badge + ' · ' + term) : evt.badge;
-    out.title = evt.title;
-    out.detail = evt.detail;
+    const evtBadgeLoc: string = I18n.eventBadge(evt.badge);
+    out.badge = termLoc.length > 0 ? (evtBadgeLoc + ' · ' + termLoc) : evtBadgeLoc;
+    out.title = I18n.lang() === 'zh-Hans' ? evt.title : evtBadgeLoc;
+    out.detail = I18n.lang() === 'zh-Hans' ? evt.detail : evtBadgeLoc;
     return out;
   }
 
@@ -249,17 +253,17 @@ export function resolveNightTheme(ymd: number[], result: ScoreResult, mwScore: n
   if (phase === '满月') {
     out.bgIndex = BgSlot.MOONRISE;
     out.priority = 1;
-    out.badge = term.length > 0 ? ('满月 · ' + term) : '满月';
-    out.title = term.length > 0 ? ('望日满月 · ' + term) : '望日满月';
-    out.detail = '月光强烈不适合拍摄暗弱深空，更适合赏月或月出地景摄影';
+    out.badge = termLoc.length > 0 ? (I18n.t('theme_full_moon') + ' · ' + termLoc) : I18n.t('theme_full_moon');
+    out.title = termLoc.length > 0 ? (I18n.t('theme_full_moon_title') + ' · ' + termLoc) : I18n.t('theme_full_moon_title');
+    out.detail = I18n.t('theme_full_moon_detail');
     return out;
   }
   if (phase === '新月') {
     out.bgIndex = result.bortle <= 5 ? BgSlot.MILKYWAY : BgSlot.AGCARINAE;
     out.priority = 1;
-    out.badge = term.length > 0 ? ('新月暗夜 · ' + term) : '新月暗夜';
-    out.title = term.length > 0 ? ('朔日无月夜 · ' + term) : '朔日无月夜';
-    out.detail = '整夜无月光干扰，是本月拍摄深空星云与银河的最佳暗夜窗口';
+    out.badge = termLoc.length > 0 ? (I18n.t('theme_new_moon') + ' · ' + termLoc) : I18n.t('theme_new_moon');
+    out.title = termLoc.length > 0 ? (I18n.t('theme_new_moon_title') + ' · ' + termLoc) : I18n.t('theme_new_moon_title');
+    out.detail = I18n.t('theme_new_moon_detail');
     return out;
   }
 
@@ -267,9 +271,9 @@ export function resolveNightTheme(ymd: number[], result: ScoreResult, mwScore: n
   if (term.length > 0) {
     out.bgIndex = solarTermBg(term);
     out.priority = 2;
-    out.badge = term + ' · 节气';
-    out.title = '二十四节气 · ' + term;
-    out.detail = solarTermDetail(term);
+    out.badge = termLoc + ' · ' + I18n.t('theme_solar_term_suffix');
+    out.title = I18n.t('theme_solar_term_prefix') + ' · ' + termLoc;
+    out.detail = I18n.solarTermDetail(term);
     return out;
   }
 

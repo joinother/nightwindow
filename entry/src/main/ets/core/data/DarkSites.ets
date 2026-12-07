@@ -1,5 +1,6 @@
 import { ViirsBortle } from '../map/ViirsBortle';
 import { geoLocationManager } from '@kit.LocationKit';
+import { I18n } from '../../common/I18n';
 
 /**
  * 全球动态暗夜站点搜索引擎：
@@ -83,7 +84,7 @@ const RAD: number = Math.PI / 180.0;
 const resolvedNameCache: Map<string, string> = new Map();
 
 function coordCacheKey(lat: number, lon: number): string {
-  return (Math.round(lat * 10) / 10).toFixed(1) + ',' + (Math.round(lon * 10) / 10).toFixed(1);
+  return I18n.lang() + ':' + (Math.round(lat * 10) / 10).toFixed(1) + ',' + (Math.round(lon * 10) / 10).toFixed(1);
 }
 
 /** 两点球面距离（km） */
@@ -102,8 +103,7 @@ function bearingOf(lat1: number, lon1: number, lat2: number, lon2: number): stri
     - Math.sin(lat1 * RAD) * Math.cos(lat2 * RAD) * Math.cos((lon2 - lon1) * RAD);
   let deg: number = Math.atan2(y, x) / RAD;
   deg = (deg + 360) % 360;
-  const names: string[] = ['正北', '东北', '正东', '东南', '正南', '西南', '正西', '西北'];
-  return names[Math.round(deg / 45) % 8];
+  return I18n.bearing(Math.round(deg / 45) % 8);
 }
 
 /** 球面正算：从 (lat, lon) 沿 azimuthDeg 走 km 公里后的经纬度 */
@@ -139,7 +139,7 @@ function nearestCurated(lat: number, lon: number, targetBortle: number): DarkHin
   }
   if (best === null) return null;
   const hint: DarkHint = new DarkHint();
-  hint.name = best.name;
+  hint.name = I18n.darkSiteName(best.name);
   hint.bortle = best.bortle;
   hint.km = Math.round(bestKm);
   hint.bearing = bearingOf(lat, lon, best.lat, best.lon);
@@ -205,7 +205,7 @@ export function nearestDarkSite(lat: number, lon: number, currentBortle: number)
       const hint: DarkHint = new DarkHint();
       const bearing: string = bearingOf(lat, lon, dynLat, dynLon);
       const cachedName: string | undefined = resolvedNameCache.get(coordCacheKey(dynLat, dynLon));
-      hint.name = cachedName !== undefined ? cachedName : (bearing + '暗夜区');
+      hint.name = cachedName !== undefined ? cachedName : I18n.tf('dark_dir_zone', bearing);
       hint.bortle = dynBortle;
       hint.km = Math.round(dynKm);
       hint.bearing = bearing;
@@ -233,7 +233,7 @@ export async function resolveDarkHintName(originLat: number, originLon: number,
       latitude: hint.lat,
       longitude: hint.lon,
       maxItems: 1,
-      locale: 'zh'
+      locale: I18n.geoLocale()
     };
     const addrs: Array<geoLocationManager.GeoAddress> = await geoLocationManager.getAddressesFromLocation(req);
     if (addrs !== undefined && addrs.length > 0) {
@@ -245,7 +245,7 @@ export async function resolveDarkHintName(originLat: number, originLon: number,
         ? (city.length > 0 && dist !== city ? (city + '·' + dist) : dist)
         : (city.length > 0 ? city : admin);
       if (label.length > 0) {
-        const fullName: string = label + '暗夜区';
+        const fullName: string = I18n.tf('dark_nearby', label);
         resolvedNameCache.set(coordCacheKey(hint.lat, hint.lon), fullName);
         const named: DarkHint = new DarkHint();
         named.name = fullName;

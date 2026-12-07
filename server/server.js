@@ -20,6 +20,7 @@ const QW_KEY = process.env.QW_KEY || '';
 const TTL_MS = Number(process.env.NW_TTL_MS || 30 * 60 * 1000);
 const MAX_KEYS = 800;
 const CACHE_FILE = process.env.NW_CACHE_FILE || '/var/lib/nightwindow/wx-cache.json';
+const FEEDBACK_FILE = process.env.NW_FEEDBACK_FILE || '/var/lib/nightwindow/feedback.jsonl';
 const CACHE_VERSION = 1;
 const TRUSTED_PROXY = parseTrustedProxy(process.env.NW_TRUSTED_PROXY);
 const runUpstream = createUpstreamScheduler();
@@ -625,6 +626,104 @@ async function handleWx(u) {
   return body;
 }
 
+const FEEDBACK_GRID_RE = /^(-?\d{1,2}\.\d),(-?\d{1,3}\.\d)$/;
+const FEEDBACK_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const FEEDBACK_VER_RE = /^[A-Za-z0-9._-]{1,24}$/;
+const MAX_FEEDBACK_BODY = 16 * 1024;
+const MAX_FEEDBACK_ITEMS = 30;
+
+function readJsonBody(req, maxBytes) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let total = 0;
+    let settled = false;
+    req.on('data', (chunk) => {
+      if (settled) return;
+      total += chunk.length;
+      if (total > maxBytes) {
+        settled = true;
+        reject(new Error('body_too_large'));
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      if (settled) return;
+      settled = true;
+      try {
+        const text = Buffer.concat(chunks).toString('utf8');
+        resolve(text.length > 0 ? JSON.parse(text) : {});
+      } catch (e) {
+        reject(new Error('bad_json'));
+      }
+    });
+    req.on('error', () => {
+      if (settled) return;
+      settled = true;
+      reject(new Error('read_error'));
+    });
+  });
+}
+
+/**
+ * 接收客户端匿名云量实况反馈（POST /v1/feedback）：
+ * 隐私边界：不记录 IP/UA/设备号，仅校验并落盘 0.1° 粗化网格 + 日期 + 预报云量 + 实况档位。
+ */
+async function handleFeedback(req) {
+  if ((req.method || 'GET').toUpperCase() !== 'POST') {
+    throw new Error('method_not_allowed');
+  }
+  const body = await readJsonBody(req, MAX_FEEDBACK_BODY);
+  if (!body || !Array.isArray(body.items) || body.items.length === 0) {
+    throw new Error('bad_items');
+  }
+  if (body.items.length > MAX_FEEDBACK_ITEMS) {
+    throw new Error('too_many_items');
+  }
+  const dayTag = new Date().toISOString().slice(0, 10);
+  const lines = [];
+  for (const raw of body.items) {
+    if (!raw || typeof raw !== 'object') continue;
+    const grid = String(raw.city_grid || '').trim();
+    const gm = FEEDBACK_GRID_RE.exec(grid);
+    if (!gm) continue;
+    const glat = Number(gm[1]);
+    const glon = Number(gm[2]);
+    if (!Number.isFinite(glat) || !Number.isFinite(glon)
+      || glat < -90 || glat > 90 || glon < -180 || glon > 180) {
+      continue;
+    }
+    const date = String(raw.date || '').trim();
+    if (!FEEDBACK_DATE_RE.test(date)) continue;
+    const predicted = Number(raw.predicted);
+    const actual = Number(raw.actual);
+    if (!Number.isFinite(predicted) || predicted < 0 || predicted > 100) continue;
+    if (!Number.isInteger(actual) || actual < 0 || actual > 3) continue;
+    const verRaw = String(raw.ver || '1.0.0').trim();
+    const ver = FEEDBACK_VER_RE.test(verRaw) ? verRaw : 'unknown';
+    lines.push(JSON.stringify({
+      received: dayTag,
+      city_grid: grid,
+      date,
+      predicted: Math.round(predicted),
+      actual,
+      ver
+    }));
+  }
+  if (lines.length === 0) {
+    throw new Error('no_valid_items');
+  }
+  try {
+    fs.mkdirSync(path.dirname(FEEDBACK_FILE), { recursive: true });
+    fs.appendFileSync(FEEDBACK_FILE, lines.join('\n') + '\n', 'utf8');
+  } catch (e) {
+    log('feedback write fail:', e.message);
+    throw new Error('storage_error');
+  }
+  log('feedback accepted:', lines.length);
+  return { ok: true, accepted: lines.length };
+}
+
 const server = http.createServer(async (req, res) => {
   const ip = clientIp(req, TRUSTED_PROXY);
   const send = (code, obj, sign = false) => {
@@ -651,6 +750,7 @@ const server = http.createServer(async (req, res) => {
     if (u.pathname === '/v1/grid') return send(200, await handleGrid(u), true);
     if (u.pathname === '/v1/world') return send(200, await handleWorld(), true);
     if (u.pathname === '/v1/week') return send(200, await handleWeek(u), true);
+    if (u.pathname === '/v1/feedback') return send(200, await handleFeedback(req), true);
     send(404, { ok: false, error: 'not_found' });
   } catch (e) {
     send(400, { ok: false, error: e.message });

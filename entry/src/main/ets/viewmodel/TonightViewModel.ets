@@ -6,6 +6,7 @@ import { WeatherBundle } from '../core/weather/WeatherTypes';
 import { NightTheme, resolveNightTheme } from '../core/astro/AstroTheme';
 import { RiseSetEvents, computeNightRiseSet } from '../core/astro/Astro';
 import { outOfChina } from '../core/geo/Coord';
+import { I18n } from '../common/I18n';
 
 /** 一天的概览（七天页用） */
 @ObservedV2
@@ -20,6 +21,7 @@ export class DayScore {
   @Trace badge: string = '';
   @Trace wet: boolean = false;        // 当晚有中雨以上降水
   @Trace hasWeather: boolean = false; // 是否有真实气象预报（false 时不显示假分）
+  @Trace hasWindow: boolean = false;  // 是否有可观测窗口（与语言无关）
 }
 
 export const CITIES: City[] = [
@@ -39,6 +41,7 @@ export const CITIES: City[] = [
 export class TonightViewModel {
   @Trace cityIndex: number = 0;
   @Trace city: City = CITIES[0];
+  @Trace langEpoch: number = 0;
   @Trace result: ScoreResult = new ScoreResult();
   @Trace weekRows: DayScore[] = [];
   @Trace darkHint: DarkHint | null = null;
@@ -109,40 +112,42 @@ export class TonightViewModel {
   /** 缓存陈旧时长的人类可读文案 */
   @Computed
   get weatherAgeText(): string {
+    const _l: number = this.langEpoch;
     if (this.weatherUpdated <= 0) return '';
     const diffMin: number = Math.max(0, Math.round((Date.now() - this.weatherUpdated) / 60000));
-    if (diffMin < 2) return '刚刚';
-    if (diffMin < 60) return diffMin.toString() + ' 分钟前';
+    if (diffMin < 2) return I18n.t('age_just_now');
+    if (diffMin < 60) return I18n.tf('age_min', diffMin.toString());
     const hrs: number = Math.round(diffMin / 60);
-    return hrs.toString() + ' 小时前';
+    return I18n.tf('age_hr', hrs.toString());
   }
 
   /** L2/L3 诚实提示文案（正常时为空串，不打扰主屏） */
   @Computed
   get degradedNote(): string {
+    const _l: number = this.langEpoch;
     if (this.isAstroOnly) {
       if (this.dayOffset === 0 || !this.weekLoaded) {
         if (this.weatherDegraded === 'quota') {
-          return '今日气象额度已用完 · 仅展示离线天文信息';
+          return I18n.t('deg_quota_astro');
         }
         if (this.weatherDegraded === 'rate_limited') {
-          return '请求过于频繁 · 稍后再试（已保留离线天文）';
+          return I18n.t('deg_rate_astro');
         }
-        return '暂无气象预报 · 仅展示离线天文信息';
+        return I18n.t('deg_no_wx_astro');
       }
-      return '超出 7 天预报范围 · 仅展示离线天文信息';
+      return I18n.t('deg_beyond_7d');
     }
     if (this.weatherOk && this.weatherStale && this.weatherDegraded === 'quota') {
       const age: string = this.weatherAgeText;
       return age.length > 0
-        ? ('气象额度已达上限 · 当前使用 ' + age + ' 缓存')
-        : '气象额度已达上限 · 当前使用缓存';
+        ? I18n.tf('deg_quota_cache_age', age)
+        : I18n.t('deg_quota_cache');
     }
     if (this.weatherOk && this.weatherStale && this.weatherDegraded === 'offline') {
       const age: string = this.weatherAgeText;
       return age.length > 0
-        ? ('当前离线 · 使用 ' + age + ' 缓存')
-        : '当前离线 · 使用本地缓存';
+        ? I18n.tf('deg_off_cache_age', age)
+        : I18n.t('deg_off_cache');
     }
     return '';
   }
@@ -220,10 +225,10 @@ export class TonightViewModel {
   @Computed
   get dateText(): string {
     const _v: number = this.dateEpoch;
+    const _l: number = this.langEpoch;
     const d: Date = new Date(TonightViewModel.BASE[0], TonightViewModel.BASE[1] - 1,
       TonightViewModel.BASE[2] + this.dayOffset);
-    const wd: string[] = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
-    return (d.getMonth() + 1).toString() + '月' + d.getDate().toString() + '日 ' + wd[d.getDay()];
+    return I18n.formatDateWithWeekday(d.getMonth() + 1, d.getDate(), d.getDay());
   }
 
   /** 切到指定绝对天数偏移（0=今夜 .. 6=第 7 晚，严格对齐 168h 真实预报窗口） */
@@ -256,7 +261,8 @@ export class TonightViewModel {
   /** 派生值：城市名 */
   @Computed
   get cityName(): string {
-    return this.city.name;
+    const _l: number = this.langEpoch;
+    return I18n.cityName(this.city.name);
   }
 
   /** 换城市并重算（页面不再手工搬运） */
@@ -314,18 +320,20 @@ export class TonightViewModel {
     if (minT > 900) return '';
     const lo: number = Math.round(minT);
     const hi: number = Math.round(maxT);
-    const tip: string = lo <= 0 ? '严寒注意防冻与镜片防结霜'
-      : lo <= 8 ? '夜间较冷，建议加厚外套'
-      : lo <= 16 ? '夜间微凉，备件长袖'
-      : '夜温舒适';
-    return '夜温 ' + lo.toString() + '° — ' + hi.toString() + '°C · ' + tip;
+    const tip: string = lo <= 0 ? I18n.t('temp_freezing')
+      : lo <= 8 ? I18n.t('temp_cold')
+      : lo <= 16 ? I18n.t('temp_cool')
+      : I18n.t('temp_mild');
+    return I18n.tf('temp_note', lo.toString(), hi.toString(), tip);
   }
 
   /** 和风实时空气质量摘要（仅今夜拿到实测 AQI 时展示，零冗余） */
   private buildAirNote(d: DayData): string {
     if (d.aqi < 0) return '';
-    let s: string = '空气 AQI ' + d.aqi.toString();
-    if (d.airCat.length > 0) s += '（' + d.airCat + '）';
+    let s: string = I18n.tf('air_aqi', d.aqi.toString());
+    if (d.airCat.length > 0 && (I18n.lang() === 'zh-Hans' || I18n.lang() === 'zh-Hant')) {
+      s += '（' + d.airCat + '）';
+    }
     if (d.pm25 >= 0) s += ' · PM2.5 ' + d.pm25.toString();
     return s;
   }
@@ -337,7 +345,7 @@ export class TonightViewModel {
     let fallback: DayScore | null = null;
     for (const r of this.weekRows) {
       if (r.absOffset <= this.dayOffset) continue;
-      if (!r.hasWeather || r.wet || r.windowText === '无窗口' || r.windowText === '有雨' || r.windowText === '仅离线天文') {
+      if (!r.hasWeather || r.wet || !r.hasWindow) {
         continue;
       }
       if (r.total >= 30) return r;
@@ -349,20 +357,21 @@ export class TonightViewModel {
   /** §5.2 / §5.5 有效肉眼极限星等文案 */
   @Computed
   get limitMagText(): string {
+    const _l: number = this.langEpoch;
     const mag: number = effectiveLimitMag(this.result.bortle, this.result.moonIllum, this.result.moonAltDeg);
-    return mag.toFixed(1) + ' 等';
+    return I18n.tf('mag_unit', mag.toFixed(1));
   }
 
   /** §5.1 月相名称 */
   @Computed
   get moonPhaseLabel(): string {
+    const _l: number = this.langEpoch;
     return moonPhaseName(this.result.moonAge);
   }
 
   /** 七天概览（固定锚定今夜起 0..6 晚，避免切到某晚后列表滑出 7 天预报范围） */
   week(): DayScore[] {
     const out: DayScore[] = [];
-    const wdName: string[] = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
     for (let i = 0; i < 7; i++) {
       const absOff: number = i;
       const d: DayData = this.dayFor(absOff);
@@ -381,15 +390,16 @@ export class TonightViewModel {
       const row: DayScore = new DayScore();
       row.absOffset = absOff;
       row.hasWeather = hasWx;
-      row.label = (dt.getMonth() + 1).toString() + '月' + dt.getDate().toString() + '日';
-      row.weekday = wdName[dt.getDay()];
+      row.label = I18n.formatShortDate(dt.getMonth() + 1, dt.getDate());
+      row.weekday = I18n.weekday(dt.getDay());
       row.total = hasWx && best !== null ? best.total : 0;
-      row.grade = hasWx ? (best === null ? '—' : best.grade) : '无预报';
+      row.grade = hasWx ? (best === null ? '—' : best.grade) : I18n.t('source_none');
       row.wet = hasWx && best !== null && best.wet;
+      row.hasWindow = hasWx && best !== null && best.window !== null && !row.wet;
       row.windowText = !hasWx
-        ? '仅离线天文'
+        ? I18n.t('astro_only_short')
         : ((best === null || best.window === null)
-          ? (row.wet ? '有雨' : '无窗口') : best.window.text);
+          ? (row.wet ? I18n.t('rain_short') : I18n.t('no_window_short')) : best.window.text);
       row.targetName = best === null ? '' : best.targetName;
       row.badge = dayTheme.badge;
       out.push(row);
@@ -405,6 +415,7 @@ export class TonightViewModel {
   /** 七天汇总文案（聚焦七天气象趋势；暗夜推荐统一放在底部专属卡片，不再重复） */
   @Computed
   get weekSummary(): string {
+    const _l: number = this.langEpoch;
     if (this.weekRows.length === 0) return '';
     let best: DayScore | null = null;
     for (const r of this.weekRows) {
@@ -413,13 +424,13 @@ export class TonightViewModel {
     }
     if (best === null) {
       return this.weatherDegraded === 'quota'
-        ? '今日气象额度已用完 · 仅展示日期与天象'
-        : '暂无 7 天气象预报 · 仅展示日期与天象';
+        ? I18n.t('week_sum_quota')
+        : I18n.t('week_sum_no_wx');
     }
     if (best.total >= 30) {
-      return '本周最佳 ' + best.label + ' · ' + best.total.toString() + ' 分';
+      return I18n.tf('week_sum_best', best.label, best.total.toString());
     }
-    return '整周观测条件偏弱 · 可向周边暗夜区转移';
+    return I18n.t('week_sum_weak');
   }
 
   private demoDayOffset(baseCloud: number): DayData {

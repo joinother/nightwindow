@@ -1,3 +1,5 @@
+import { I18n } from '../../common/I18n';
+
 /**
  * 天文计算内核：纯函数，不依赖任何 @ohos 系统能力。
  * 口径与原型一致（Meeus 简化星历）。
@@ -251,6 +253,10 @@ export function computeNightRiseSet(
   let prevAstro: number = evalAstro(prevH);
   let prevMoon: number = evalMoon(prevH);
 
+  let sunsetH: number = -1;
+  let sunriseH: number = -1;
+  let astroStartH: number = -1;
+  let astroEndH: number = -1;
   let moonriseH: number = -1;
   let moonsetH: number = -1;
 
@@ -262,16 +268,20 @@ export function computeNightRiseSet(
     const curAstro: number = evalAstro(h);
     const curMoon: number = evalMoon(h);
 
-    if (out.sunset.length === 0 && prevSun >= 0 && curSun < 0) {
-      out.sunset = fmtLocalHour(bisectCrossing(prevH, h, prevSun, evalSun));
-    } else if (out.sunrise.length === 0 && prevSun < 0 && curSun >= 0) {
-      out.sunrise = fmtLocalHour(bisectCrossing(prevH, h, prevSun, evalSun));
+    if (sunsetH < 0 && prevSun >= 0 && curSun < 0) {
+      sunsetH = bisectCrossing(prevH, h, prevSun, evalSun);
+      out.sunset = fmtLocalHour(sunsetH);
+    } else if (sunriseH < 0 && prevSun < 0 && curSun >= 0) {
+      sunriseH = bisectCrossing(prevH, h, prevSun, evalSun);
+      out.sunrise = fmtLocalHour(sunriseH);
     }
 
-    if (out.astroStart.length === 0 && prevAstro >= 0 && curAstro < 0) {
-      out.astroStart = fmtLocalHour(bisectCrossing(prevH, h, prevAstro, evalAstro));
-    } else if (out.astroEnd.length === 0 && prevAstro < 0 && curAstro >= 0) {
-      out.astroEnd = fmtLocalHour(bisectCrossing(prevH, h, prevAstro, evalAstro));
+    if (astroStartH < 0 && prevAstro >= 0 && curAstro < 0) {
+      astroStartH = bisectCrossing(prevH, h, prevAstro, evalAstro);
+      out.astroStart = fmtLocalHour(astroStartH);
+    } else if (astroEndH < 0 && prevAstro < 0 && curAstro >= 0) {
+      astroEndH = bisectCrossing(prevH, h, prevAstro, evalAstro);
+      out.astroEnd = fmtLocalHour(astroEndH);
     }
 
     if (moonriseH < 0 && prevMoon < 0 && curMoon >= 0) {
@@ -288,37 +298,45 @@ export function computeNightRiseSet(
     prevMoon = curMoon;
   }
 
+  // 全站统一航旅风跨天上标 ⁺¹（凡跨过 00:00 的次日时刻加 ⁺¹，极简且零歧义）
+  const markNextDay = (hm: string, hVal: number): string => hVal >= 24.0 ? (hm + '⁺¹') : hm;
+
   // 太阳文案
-  if (out.sunset.length > 0 && out.sunrise.length > 0) {
-    out.sunSummary = '日落 ' + out.sunset + ' · 日出 ' + out.sunrise;
-  } else if (out.sunset.length > 0) {
-    out.sunSummary = '日落 ' + out.sunset;
-  } else if (out.sunrise.length > 0) {
-    out.sunSummary = '日出 ' + out.sunrise;
+  const sunsetLabel: string = I18n.t('sunset') + ' ' + markNextDay(out.sunset, sunsetH);
+  const sunriseLabel: string = I18n.t('sunrise') + ' ' + markNextDay(out.sunrise, sunriseH);
+  if (sunsetH >= 0 && sunriseH >= 0) {
+    out.sunSummary = sunsetLabel + ' · ' + sunriseLabel;
+  } else if (sunsetH >= 0) {
+    out.sunSummary = sunsetLabel;
+  } else if (sunriseH >= 0) {
+    out.sunSummary = sunriseLabel;
   } else {
-    out.sunSummary = evalSun(24.0) >= 0 ? '极昼（太阳不落）' : '极夜（太阳不升）';
+    out.sunSummary = evalSun(24.0) >= 0 ? I18n.t('polar_day') : I18n.t('polar_night');
   }
 
   // 天文夜文案
-  if (out.astroStart.length > 0 && out.astroEnd.length > 0) {
-    out.astroSummary = '天文夜 ' + out.astroStart + ' — ' + out.astroEnd;
+  if (astroStartH >= 0 && astroEndH >= 0) {
+    out.astroSummary = I18n.t('astro_night') + ' ' + markNextDay(out.astroStart, astroStartH)
+      + ' — ' + markNextDay(out.astroEnd, astroEndH);
   } else if (evalAstro(24.0) < 0) {
-    out.astroSummary = '整夜天文夜';
+    out.astroSummary = I18n.t('astro_all_night');
   } else {
-    out.astroSummary = '今夜无天文夜';
+    out.astroSummary = I18n.t('astro_no_night');
   }
 
-  // 月亮起落文案（按观测夜先后顺序排列，方便直接判断无月时段）
+  // 月亮起落文案（按观测夜先后顺序排列，次日时刻统一带 ⁺¹）
+  const moonriseLabel: string = I18n.t('moonrise') + ' ' + markNextDay(out.moonrise, moonriseH);
+  const moonsetLabel: string = I18n.t('moonset') + ' ' + markNextDay(out.moonset, moonsetH);
   if (moonriseH >= 0 && moonsetH >= 0) {
     out.moonSummary = moonriseH <= moonsetH
-      ? ('月出 ' + out.moonrise + ' · 月落 ' + out.moonset)
-      : ('月落 ' + out.moonset + ' · 月出 ' + out.moonrise);
+      ? (moonriseLabel + ' · ' + moonsetLabel)
+      : (moonsetLabel + ' · ' + moonriseLabel);
   } else if (moonriseH >= 0) {
-    out.moonSummary = '月出 ' + out.moonrise;
+    out.moonSummary = moonriseLabel;
   } else if (moonsetH >= 0) {
-    out.moonSummary = '月落 ' + out.moonset;
+    out.moonSummary = moonsetLabel;
   } else {
-    out.moonSummary = evalMoon(24.0) >= 0 ? '整夜在天上' : '整夜无月';
+    out.moonSummary = evalMoon(24.0) >= 0 ? I18n.t('moon_all_night') : I18n.t('moon_below_all');
   }
 
   return out;

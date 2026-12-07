@@ -1,0 +1,56 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "今夜の星空 メインモジュール"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "星空観測指数"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "今夜の星空"
+    },
+    {
+      "name": "loc_reason",
+      "value": "現在地の気象予報と天体高度の計算に使用します。オフにして手動で地点を選ぶこともできます。"
+    },
+    {
+      "name": "loc_reason_precise",
+      "value": "周辺の光害レベル（Bortle）と最寄りの暗空スポットまでの距離計算に使用します。"
+    },
+    {
+      "name": "cal_read_reason",
+      "value": "同じ観望時間帯の予定がすでに登録されているか確認するために使用します。"
+    },
+    {
+      "name": "cal_write_reason",
+      "value": "「予定追加」をタップした際、観望時間帯を30分前通知付きでカレンダーへ登録します。"
+    },
+    {
+      "name": "EntryFormAbility_label",
+      "value": "今夜の星空 ウィジェット"
+    },
+    {
+      "name": "EntryFormAbility_desc",
+      "value": "今夜の星空指数、最適時間帯、日没・天文暗夜を表示するホームウィジェット"
+    },
+    {
+      "name": "widget_2x2_name",
+      "value": "今夜の星空 · コンパクト"
+    },
+    {
+      "name": "widget_2x2_desc",
+      "value": "星空指数・天の川・雲量・最適時間帯をひと目で確認"
+    },
+    {
+      "name": "widget_2x4_name",
+      "value": "今夜の星空 · ワイド"
+    },
+    {
+      "name": "widget_2x4_desc",
+      "value": "星空指数・最適時間帯・日没/日の出・天文暗夜・月相を表示"
+    }
+  ]
+}

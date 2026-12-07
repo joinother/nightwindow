@@ -3,6 +3,7 @@ import { calendarManager } from '@kit.CalendarKit';
 import { Window } from '../core/data/Models';
 import { HOURS } from '../core/score/Score';
 import { Logger } from './Logger';
+import { I18n } from './I18n';
 
 export class ReminderOutcome {
   ok: boolean = false;
@@ -58,7 +59,7 @@ export class WindowReminder {
         && permRes.authResults[1] === 0;
       if (!granted) {
         out.denied = true;
-        out.message = '未授予日历权限，可在系统设置中开启';
+        out.message = I18n.t('cal_denied');
         return out;
       }
 
@@ -68,7 +69,7 @@ export class WindowReminder {
       const range: number[] = WindowReminder.windowTimeRangeMs(ymd, win);
       const startMs: number = range[0];
       const endMs: number = range[1];
-      const title: string = '今夜星 · ' + cityName + ' 观星窗口';
+      const title: string = I18n.tf('cal_title', cityName);
 
       // 按时间段与标题去重，避免重复点击生成多条日程
       try {
@@ -79,7 +80,7 @@ export class WindowReminder {
           if (ev.title === title) {
             out.ok = true;
             out.duplicate = true;
-            out.message = '该观星窗口已在系统日历提醒中';
+            out.message = I18n.t('cal_dup');
             return out;
           }
         }
@@ -88,9 +89,9 @@ export class WindowReminder {
       }
 
       const lines: string[] = [
-        '观星指数 ' + score.toString() + '/100 · 银河 ' + mwScore.toString(),
-        '推荐目标：' + targetName + ' · 光害 Bortle ' + bortle.toString(),
-        '最佳窗口：' + win.text
+        I18n.tf('cal_line1', score.toString(), mwScore.toString()),
+        I18n.tf('cal_line2', targetName, bortle.toString()),
+        I18n.tf('cal_line3', win.text)
       ];
       if (sunNote.length > 0 || astroNote.length > 0) {
         lines.push((sunNote.length > 0 ? sunNote : '')
@@ -110,12 +111,12 @@ export class WindowReminder {
       await cal.addEvent(event);
       Logger.info('calendar reminder added: ' + title + ' ' + win.text);
       out.ok = true;
-      out.message = '已加入系统日历 · 提前 30 分钟提醒';
+      out.message = I18n.t('cal_added');
       return out;
     } catch (e) {
       const err = e as Error;
       console.error('WindowReminder error: ' + err.message);
-      out.message = '写入日历提醒失败，请稍后重试';
+      out.message = I18n.t('cal_fail');
       return out;
     }
   }

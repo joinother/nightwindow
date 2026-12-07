@@ -5,6 +5,7 @@
 import { City, DayData, HourlyWeather, TargetPoint, Window, ScoreResult } from '../data/Models';
 import { airmass, altOf, moonEq, moonAlt, angSep, sunAlt, MoonState } from '../astro/Astro';
 import { outOfChina } from '../geo/Coord';
+import { I18n } from '../../common/I18n';
 
 /** 全球深空候选目标（兼顾北半球与南半球） */
 export const DEEP_TARGETS: TargetPoint[] = [
@@ -105,7 +106,11 @@ export function windowFor(day: DayData, city: City, target: TargetPoint, ymd: nu
 
   const s: number = HOURS[bestStart];
   const e: number = HOURS[bestStart + bestLen - 1];
-  const text: string = pad2(s) + ':00 — ' + pad2((e + 1) % 24) + ':00';
+  const endRaw: number = e + 1;
+  const endH: number = endRaw % 24;
+  const sMark: string = s < 12 ? '⁺¹' : '';
+  const eMark: string = (endRaw >= 24 || endH < 12) ? '⁺¹' : '';
+  const text: string = pad2(s) + ':00' + sMark + ' — ' + pad2(endH) + ':00' + eMark;
   return new Window(bestStart, bestStart + bestLen - 1, text);
 }
 
@@ -126,7 +131,8 @@ function julianDayLocal(y: number, m: number, d: number, hUT: number): number {
 /** 核心评分 */
 export function scoreFor(day: DayData, city: City, target: TargetPoint, win: Window | null, ymd: number[]): ScoreResult {
   const res: ScoreResult = new ScoreResult();
-  res.targetName = target.name;
+  res.rawTargetName = target.name;
+  res.targetName = I18n.targetName(target.name);
   res.window = win;
 
   const seg: HourlyWeather[] = win === null ? day.hourly : day.hourly.slice(win.start, win.end + 1);
@@ -251,25 +257,24 @@ export function scoreFor(day: DayData, city: City, target: TargetPoint, win: Win
   res.dew = Math.round(dewS);
 
   // 等级
-  if (res.total >= 70) res.grade = '极好';
-  else if (res.total >= 50) res.grade = '良好';
-  else if (res.total >= 30) res.grade = '一般';
-  else res.grade = '差';
+  if (res.total >= 70) res.grade = I18n.grade(0);
+  else if (res.total >= 50) res.grade = I18n.grade(1);
+  else if (res.total >= 30) res.grade = I18n.grade(2);
+  else res.grade = I18n.grade(3);
 
   // 主要限制（覆盖降水、光污染、月光、目标高度角与五项气象因子）
   if (wet) {
-    res.limit = '降水';
+    res.limit = I18n.limitFactor(0);
   } else if (airF < 0.80) {
-    res.limit = '目标高度角';
+    res.limit = I18n.limitFactor(1);
   } else {
-    const parts: string[] = ['云量', '通透度', '视宁度', '露点', '风速', '光污染', '月光'];
     const vals: number[] = [
       res.cloud, res.transp, res.seeing, res.dew, res.wind,
       Math.round(skyBase * 100), Math.round(moonF * 100)
     ];
     let mi: number = 0;
     for (let i = 1; i < vals.length; i++) if (vals[i] < vals[mi]) mi = i;
-    res.limit = parts[mi];
+    res.limit = I18n.limitFactor(mi + 2);
   }
 
   return res;
@@ -448,15 +453,15 @@ export function effectiveLimitMag(bortle: number, moonIllum: number, moonAltDeg:
   return Math.max(1.5, Math.round((base - dm) * 10) / 10);
 }
 
-/** 月龄 → 中文月相名 */
+/** 月龄 → 多语言月相名 */
 export function moonPhaseName(age: number): string {
   const a: number = ((age % 29.53) + 29.53) % 29.53;
-  if (a < 1.2 || a >= 28.3) return '新月';
-  if (a < 6.4) return '蛾眉月';
-  if (a < 8.4) return '上弦月';
-  if (a < 13.6) return '盈凸月';
-  if (a < 15.9) return '满月';
-  if (a < 21.1) return '亏凸月';
-  if (a < 23.1) return '下弦月';
-  return '残月';
+  if (a < 1.2 || a >= 28.3) return I18n.moonPhase(0);
+  if (a < 6.4) return I18n.moonPhase(1);
+  if (a < 8.4) return I18n.moonPhase(2);
+  if (a < 13.6) return I18n.moonPhase(3);
+  if (a < 15.9) return I18n.moonPhase(4);
+  if (a < 21.1) return I18n.moonPhase(5);
+  if (a < 23.1) return I18n.moonPhase(6);
+  return I18n.moonPhase(7);
 }

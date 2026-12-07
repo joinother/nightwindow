@@ -388,3 +388,90 @@ test('QWeather AQI opt-in (?air=1): parses cn-mee/pm2p5/pm10, caches 3h, and yie
   assert.equal(wxCalls, 1);
   assert.equal(airCalls, 1);
 });
+
+test('POST /v1/feedback validates schema, enforces HMAC auth, and writes anonymous JSONL', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nw-fb-'));
+  const cacheFile = path.join(dir, 'wx-cache.json');
+  const fbFile = path.join(dir, 'feedback.jsonl');
+  const secret = 'test-feedback-secret-key';
+  const { hmacHex } = require('./auth');
+  const modPath = require.resolve('./server');
+  delete require.cache[modPath];
+
+  const prevEnv = {
+    NW_CACHE_FILE: process.env.NW_CACHE_FILE,
+    NW_USAGE_FILE: process.env.NW_USAGE_FILE,
+    NW_FEEDBACK_FILE: process.env.NW_FEEDBACK_FILE,
+    NW_REQ_SECRET: process.env.NW_REQ_SECRET,
+    NW_AUTH_MODE: process.env.NW_AUTH_MODE
+  };
+  process.env.NW_CACHE_FILE = cacheFile;
+  process.env.NW_USAGE_FILE = path.join(dir, 'qw-usage.json');
+  process.env.NW_FEEDBACK_FILE = fbFile;
+  process.env.NW_REQ_SECRET = secret;
+  process.env.NW_AUTH_MODE = 'strict';
+
+  const { server } = require('./server');
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+
+  t.after(() => new Promise((resolve) => {
+    server.close(() => {
+      delete require.cache[modPath];
+      for (const [k, v] of Object.entries(prevEnv)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+      fs.rmSync(dir, { recursive: true, force: true });
+      resolve();
+    });
+  }));
+
+  const post = (payload, signed = true, method = 'POST') => new Promise((resolve, reject) => {
+    const raw = JSON.stringify(payload);
+    const headers = { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(raw) };
+    if (signed) {
+      const ts = String(Date.now());
+      const nonce = 'nonce' + Math.random().toString(36).slice(2) + '0123456789abcdef';
+      const sig = hmacHex(secret, method + '\n/v1/feedback\n' + ts + '\n' + nonce);
+      headers['X-NW-Ts'] = ts;
+      headers['X-NW-Nonce'] = nonce;
+      headers['X-NW-Req-Sig'] = sig;
+    }
+    const req = http.request({
+      host: '127.0.0.1', port, path: '/v1/feedback', method, headers
+    }, (res) => {
+      let body = '';
+      res.setEncoding('utf8');
+      res.on('data', (c) => { body += c; });
+      res.on('end', () => resolve({ status: res.statusCode, body: JSON.parse(body) }));
+    });
+    req.on('error', reject);
+    req.end(raw);
+  });
+
+  // 1. Unsigned request rejected with 401
+  const rUnauth = await post({ items: [{ city_grid: '30.7,104.1', date: '2026-12-07', predicted: 85, actual: 3, ver: '1.0.0' }] }, false);
+  assert.equal(rUnauth.status, 401);
+
+  // 2. Overly precise coordinate rejected (privacy boundary: must be 0.1° grid)
+  const rPrecise = await post({ items: [{ city_grid: '30.6712,104.0621', date: '2026-12-07', predicted: 85, actual: 3, ver: '1.0.0' }] }, true);
+  assert.equal(rPrecise.status, 400);
+
+  // 3. Valid anonymous batch accepted and appended to JSONL without PII
+  const rOk = await post({
+    items: [
+      { city_grid: '30.7,104.1', date: '2026-12-07', predicted: 88, actual: 3, ver: '1.0.0' },
+      { city_grid: '38.8,93.3', date: '2026-12-06', predicted: 12, actual: 0, ver: '1.0.0' }
+    ]
+  }, true);
+  assert.equal(rOk.status, 200);
+  assert.equal(rOk.body.ok, true);
+  assert.equal(rOk.body.accepted, 2);
+
+  const lines = fs.readFileSync(fbFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  assert.equal(lines.length, 2);
+  assert.equal(lines[0].city_grid, '30.7,104.1');
+  assert.equal(lines[0].actual, 3);
+  assert.equal('ip' in lines[0], false);
+});

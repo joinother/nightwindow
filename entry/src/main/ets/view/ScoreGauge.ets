@@ -7,6 +7,7 @@ export struct ScoreGauge {
   @Param score: number = 0;
   @Param refScore: number = 0;
   @Param gaugeSize: number = 104;
+  @Param mwLabel: string = '银河';
 
   private ctx: CanvasRenderingContext2D =
     new CanvasRenderingContext2D(new RenderingContextSettings(true));
@@ -23,9 +24,12 @@ export struct ScoreGauge {
   private animTimer: number = -1;
   private readonly ANIM_MS: number = 520;
 
-  @Monitor('score', 'refScore', 'gaugeSize')
+  @Monitor('score', 'refScore', 'gaugeSize', 'mwLabel')
   onValueChange(): void {
     this.startAnimateTo(this.score, this.refScore);
+    if (this.ready) {
+      this.draw();
+    }
   }
 
   aboutToAppear(): void {
@@ -213,22 +217,28 @@ export struct ScoreGauge {
     const mwNum: string = Math.round(this.curRef).toString();
     const subY: number = cy + R * 0.56;
     const valY: number = cy + R * 0.79;
-    const subFont: number = Math.max(6.5, Math.round(8 * scale * 10) / 10);
+    const lbl: string = this.mwLabel.length > 0 ? this.mwLabel : 'MW';
+    const subFont: number = Math.max(6.0, Math.round((lbl.length > 4 ? 6.8 : 8) * scale * 10) / 10);
     const valFont: number = Math.max(8.5, Math.round(11 * scale * 10) / 10);
+    c.font = subFont.toString() + 'vp sans-serif';
+    const textW: number = c.measureText(lbl).width;
+    const dashW: number = 6 * scale;
+    const gapW: number = 3 * scale;
+    const totalW: number = dashW + gapW + textW;
+    const startX: number = cx - totalW / 2;
     // 顶部极细绯红短标线，一眼呼应红针
     c.beginPath();
-    c.moveTo(cx - 13 * scale, subY);
-    c.lineTo(cx - 7 * scale, subY);
+    c.moveTo(startX, subY);
+    c.lineTo(startX + dashW, subY);
     c.lineWidth = Math.max(1.2, 1.6 * scale);
     c.lineCap = 'round';
     c.strokeStyle = '#FF645C';
     c.stroke();
 
-    c.font = subFont.toString() + 'vp sans-serif';
     c.fillStyle = 'rgba(255, 255, 255, 0.72)';
     c.textAlign = 'left';
     c.textBaseline = 'middle';
-    c.fillText('银河', cx - 4 * scale, subY);
+    c.fillText(lbl, startX + dashW + gapW, subY);
 
     c.font = '500 ' + valFont.toString() + 'vp sans-serif';
     c.fillStyle = this.curRef >= 40 ? '#FF8B84' : 'rgba(255, 255, 255, 0.90)';

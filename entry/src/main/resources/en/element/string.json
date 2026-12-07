@@ -1,0 +1,56 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "Night Window main module"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "Stargazing Index"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "Night Window"
+    },
+    {
+      "name": "loc_reason",
+      "value": "Used to fetch local weather and compute celestial altitudes. Can be turned off anytime to pick cities manually."
+    },
+    {
+      "name": "loc_reason_precise",
+      "value": "Used to estimate local light pollution (Bortle) and distance to the nearest dark sky site."
+    },
+    {
+      "name": "cal_read_reason",
+      "value": "Used to check if the stargazing window event already exists in your calendar to avoid duplicates."
+    },
+    {
+      "name": "cal_write_reason",
+      "value": "Used when you tap Remind to add the stargazing window to your calendar with a 30-minute advance alert."
+    },
+    {
+      "name": "EntryFormAbility_label",
+      "value": "Night Window Widgets"
+    },
+    {
+      "name": "EntryFormAbility_desc",
+      "value": "Home screen widgets showing tonight stargazing index, best window, and solar/lunar rhythm."
+    },
+    {
+      "name": "widget_2x2_name",
+      "value": "Night Window · Compact"
+    },
+    {
+      "name": "widget_2x2_desc",
+      "value": "Glance at tonight stargazing index, Milky Way visibility, cloud & best window."
+    },
+    {
+      "name": "widget_2x4_name",
+      "value": "Night Window · Wide"
+    },
+    {
+      "name": "widget_2x4_desc",
+      "value": "Full tonight stargazing index, best window, sunset/sunrise, astro dark & moon phase."
+    }
+  ]
+}

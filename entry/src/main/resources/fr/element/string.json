@@ -1,0 +1,56 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "Module principal Night Window"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "Indice Astronomique"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "Night Window"
+    },
+    {
+      "name": "loc_reason",
+      "value": "Utilisée pour obtenir la météo locale et calculer l’altitude des astres. Désactivable à tout moment."
+    },
+    {
+      "name": "loc_reason_precise",
+      "value": "Utilisée pour évaluer la pollution lumineuse (Bortle) et la distance au ciel noir le plus proche."
+    },
+    {
+      "name": "cal_read_reason",
+      "value": "Utilisée pour vérifier si le créneau d’observation existe déjà dans votre calendrier."
+    },
+    {
+      "name": "cal_write_reason",
+      "value": "Utilisée lorsque vous appuyez sur Rappel pour créer l’événement avec une alerte 30 min avant."
+    },
+    {
+      "name": "EntryFormAbility_label",
+      "value": "Widgets Night Window"
+    },
+    {
+      "name": "EntryFormAbility_desc",
+      "value": "Widgets affichant l’indice astronomique, le meilleur créneau et les éphémérides."
+    },
+    {
+      "name": "widget_2x2_name",
+      "value": "Night Window · Compact"
+    },
+    {
+      "name": "widget_2x2_desc",
+      "value": "Aperçu de l’indice astronomique, Voie lactée, nuages et meilleur créneau."
+    },
+    {
+      "name": "widget_2x4_name",
+      "value": "Night Window · Large"
+    },
+    {
+      "name": "widget_2x4_desc",
+      "value": "Indice astronomique, meilleur créneau, coucher/lever du soleil, nuit astr. et lune."
+    }
+  ]
+}

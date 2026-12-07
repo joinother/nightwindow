@@ -2,7 +2,7 @@ const storage2x2: LocalStorage = new LocalStorage();
 
 /**
  * 今夜星 2×2 极简口袋桌面卡片：
- * 原比例深空底图 + 完整精炼地名与等级点 + 超轻体大分数 & 银河读数 + 彩色光谱指示条 + 今夜观测窗口。
+ * 原比例深空底图 + 顶栏（地名与等级 + 云量/月相副行）+ 超轻体大分数 & 银河读数 + 彩色光谱指示条 + 底栏（最佳窗口 & 日落日出⁺¹）。
  */
 @Entry(storage2x2)
 @Component
@@ -15,6 +15,8 @@ struct WidgetCard2x2 {
   @LocalStorageProp('grade') grade: string = '待同步';
   @LocalStorageProp('gradeColor') gradeColor: string = '#9CA3AF';
   @LocalStorageProp('windowText') windowText: string = '轻触打开今夜星';
+  @LocalStorageProp('shortMeta') shortMeta: string = '';
+  @LocalStorageProp('sunText') sunText: string = '';
   @LocalStorageProp('bgIndex') bgIndex: number = 0;
 
   private readonly bgList: Resource[] = [
@@ -54,15 +56,15 @@ struct WidgetCard2x2 {
         .height('100%')
         .linearGradient({
           angle: 180,
-          colors: [['#59000000', 0.0], ['#33000000', 0.42], ['#BF000000', 1.0]]
+          colors: [['#73000000', 0.0], ['#2E000000', 0.42], ['#BF000000', 1.0]]
         })
 
       Column() {
-        // 顶栏：精炼完整地名 + 语义色点等级
+        // 顶栏：精炼完整地名 + 语义色点等级 + 云量/月相副行
         Row({ space: 6 }) {
           Text(this.shortCity)
             .fontSize(12)
-            .fontColor('#F2FFFFFF')
+            .fontColor('#F5FFFFFF')
             .fontWeight(FontWeight.Medium)
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -85,19 +87,28 @@ struct WidgetCard2x2 {
         .width('100%')
         .alignItems(VerticalAlign.Center)
 
+        if (this.shortMeta.length > 0) {
+          Text(this.shortMeta)
+            .fontSize(10)
+            .fontColor('#B8FFFFFF')
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .margin({ top: 3 })
+        }
+
         Blank()
 
         // 核心大数字 + 银河副读数
         Row() {
           Text(this.scoreText)
-            .fontSize(44)
+            .fontSize(40)
             .fontColor('#FFFFFF')
             .fontWeight(FontWeight.Lighter)
-            .letterSpacing(-2)
+            .letterSpacing(-1.8)
           Text('/100')
             .fontSize(11)
             .fontColor('#99FFFFFF')
-            .margin({ left: 2, bottom: 8 })
+            .margin({ left: 2, bottom: 7 })
           Blank()
           Row({ space: 3 }) {
             Column()
@@ -111,12 +122,12 @@ struct WidgetCard2x2 {
               .maxLines(1)
           }
           .alignItems(VerticalAlign.Center)
-          .margin({ bottom: 9 })
+          .margin({ bottom: 8 })
         }
         .width('100%')
         .alignItems(VerticalAlign.Bottom)
 
-        // 彩色光谱指示条（呼应主屏仪表盘红→橙→黄→绿光谱，白点=综合分、红点=银河分）
+        // 彩色光谱指示条（红→橙→黄→绿；仅保留一枚纯白主圆点指示综合分，清爽不拥挤）
         Stack({ alignContent: Alignment.Start }) {
           Column()
             .width('100%')
@@ -127,20 +138,6 @@ struct WidgetCard2x2 {
               colors: [['#D8432E', 0.0], ['#E8892B', 0.30], ['#D9B62B', 0.58], ['#4CAF50', 1.0]]
             })
             .opacity(this.scoreVal >= 0 ? 0.92 : 0.35)
-
-          if (this.mwVal >= 0) {
-            Row() {
-              Column()
-                .width(5.5)
-                .height(5.5)
-                .borderRadius(3)
-                .backgroundColor('#FF645C')
-                .borderWidth(1)
-                .borderColor('#CC0A0A0A')
-            }
-            .width('100%')
-            .padding({ left: (this.clampPct(this.mwVal) * 0.92).toFixed(1) + '%' })
-          }
 
           if (this.scoreVal >= 0) {
             Row() {
@@ -157,14 +154,14 @@ struct WidgetCard2x2 {
           }
         }
         .width('100%')
-        .height(10)
-        .margin({ top: 3 })
+        .height(9)
+        .margin({ top: 2 })
 
-        // 底栏：最佳观测窗口 + 手动刷新
+        // 底栏：最佳观测窗口 + 手动刷新 + 日落日出⁺¹
         Row() {
           Text(this.windowText)
             .fontSize(11)
-            .fontColor('#F2FFFFFF')
+            .fontColor('#F5FFFFFF')
             .fontWeight(FontWeight.Medium)
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -173,7 +170,7 @@ struct WidgetCard2x2 {
           Text('↻')
             .fontSize(12)
             .fontColor('#99FFFFFF')
-            .padding({ left: 6, top: 2, bottom: 2 })
+            .padding({ left: 6, top: 1, bottom: 1 })
             .onClick(() => {
               postCardAction(this, {
                 action: 'message',
@@ -183,12 +180,21 @@ struct WidgetCard2x2 {
         }
         .width('100%')
         .alignItems(VerticalAlign.Center)
-        .margin({ top: 5 })
+        .margin({ top: 4 })
+
+        if (this.sunText.length > 0) {
+          Text(this.sunText)
+            .fontSize(9.5)
+            .fontColor('#A6FFFFFF')
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .margin({ top: 2.5 })
+        }
       }
       .width('100%')
       .height('100%')
       .alignItems(HorizontalAlign.Start)
-      .padding({ left: 13, right: 13, top: 11, bottom: 11 })
+      .padding({ left: 12, right: 12, top: 10, bottom: 10 })
     }
     .width('100%')
     .height('100%')

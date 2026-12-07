@@ -1,4 +1,5 @@
 import { HourlyWeather } from '../core/data/Models';
+import { I18n } from '../common/I18n';
 
 const NIGHT_HOURS: number[] = [18, 19, 20, 21, 22, 23, 0, 1, 2, 3, 4, 5, 6];
 
@@ -13,6 +14,7 @@ export struct NightCloudChart {
   @Param hourly: HourlyWeather[] = [];
   @Param winStart: number = -1;
   @Param winEnd: number = -1;
+  @Param langEpoch: number = 0;
 
   @Local selectedIdx: number = 4;
   private ctx: CanvasRenderingContext2D =
@@ -59,16 +61,17 @@ export struct NightCloudChart {
   }
 
   private selectedSummary(): string {
+    const _l: number = this.langEpoch;
     if (this.hourly.length === 0) return '';
     const idx: number = Math.max(0, Math.min(this.hourly.length - 1, this.selectedIdx));
     const hw: HourlyWeather = this.hourly[idx];
-    let txt: string = this.hourLabel(idx) + ' · 云 ' + Math.round(hw.cloud).toString() + '%';
+    let txt: string = this.hourLabel(idx) + ' · ' + I18n.t('cloud_short') + ' ' + Math.round(hw.cloud).toString() + '%';
     if (hw.precip >= 0.1) {
-      txt += ' · 雨 ' + hw.precip.toFixed(1) + 'mm';
+      txt += ' · ' + I18n.t('rain_short_unit') + ' ' + hw.precip.toFixed(1) + 'mm';
     }
     txt += ' · ' + Math.round(hw.temp).toString() + '°C';
     if (hw.windSpeed > 0) {
-      txt += ' · 风 ' + Math.round(hw.windSpeed).toString() + 'km/h';
+      txt += ' · ' + I18n.t('wind_short') + ' ' + Math.round(hw.windSpeed).toString() + 'km/h';
     }
     return txt;
   }
@@ -211,7 +214,7 @@ export struct NightCloudChart {
   build() {
     Column({ space: 6 }) {
       Row() {
-        Text('逐时云量')
+        Text(this.langEpoch >= 0 ? I18n.t('hourly_cloud') : '')
           .fontSize(11)
           .fontColor('#8C8C8C')
         Blank()

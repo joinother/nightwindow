@@ -1,0 +1,56 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "Módulo principal de Night Window"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "Índice Astronómico"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "Night Window"
+    },
+    {
+      "name": "loc_reason",
+      "value": "Se usa para consultar el clima local y calcular la altitud celeste. Puedes elegir ciudades manualmente."
+    },
+    {
+      "name": "loc_reason_precise",
+      "value": "Se usa para estimar la contaminación lumínica (Bortle) y la distancia al cielo oscuro más cercano."
+    },
+    {
+      "name": "cal_read_reason",
+      "value": "Se usa para comprobar si el recordatorio de observación ya existe en tu calendario."
+    },
+    {
+      "name": "cal_write_reason",
+      "value": "Se usa al pulsar Recordar para añadir la ventana de observación con un aviso 30 minutos antes."
+    },
+    {
+      "name": "EntryFormAbility_label",
+      "value": "Widgets de Night Window"
+    },
+    {
+      "name": "EntryFormAbility_desc",
+      "value": "Widgets con el índice astronómico de hoy, mejor ventana y ciclo solar/lunar."
+    },
+    {
+      "name": "widget_2x2_name",
+      "value": "Night Window · Compacto"
+    },
+    {
+      "name": "widget_2x2_desc",
+      "value": "Vista rápida del índice astronómico, Vía Láctea, nubes y mejor ventana."
+    },
+    {
+      "name": "widget_2x4_name",
+      "value": "Night Window · Amplio"
+    },
+    {
+      "name": "widget_2x4_desc",
+      "value": "Índice astronómico, mejor ventana, ocaso/alba, noche astronómica y fase lunar."
+    }
+  ]
+}

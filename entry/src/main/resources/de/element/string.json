@@ -1,0 +1,56 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "Night Window Hauptmodul"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "Sternenhimmel-Index"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "Night Window"
+    },
+    {
+      "name": "loc_reason",
+      "value": "Zur Abfrage lokaler Wetterdaten und Berechnung der Gestirnshöhe. Jederzeit manuell änderbar."
+    },
+    {
+      "name": "loc_reason_precise",
+      "value": "Zur Bestimmung der Lichtverschmutzung (Bortle) und Entfernung zum nächsten Dunkelort."
+    },
+    {
+      "name": "cal_read_reason",
+      "value": "Prüft, ob das Beobachtungsfenster bereits im Kalender eingetragen ist."
+    },
+    {
+      "name": "cal_write_reason",
+      "value": "Trägt das Beobachtungsfenster mit 30-Minuten-Erinnerung ein, wenn du auf Erinnern tippst."
+    },
+    {
+      "name": "EntryFormAbility_label",
+      "value": "Night Window Widgets"
+    },
+    {
+      "name": "EntryFormAbility_desc",
+      "value": "Startbildschirm-Widgets mit Sternenhimmel-Index, bestem Fenster und Sonnen-/Mondzeiten."
+    },
+    {
+      "name": "widget_2x2_name",
+      "value": "Night Window · Kompakt"
+    },
+    {
+      "name": "widget_2x2_desc",
+      "value": "Schnellblick auf Sternenhimmel-Index, Milchstraße, Wolken und bestes Fenster."
+    },
+    {
+      "name": "widget_2x4_name",
+      "value": "Night Window · Breit"
+    },
+    {
+      "name": "widget_2x4_desc",
+      "value": "Sternenhimmel-Index, bestes Fenster, Sonnenuntergang/-aufgang, astr. Nacht & Mondphase."
+    }
+  ]
+}

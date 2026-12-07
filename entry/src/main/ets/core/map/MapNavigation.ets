@@ -2,6 +2,7 @@ import { navi, petalMaps, mapCommon } from '@kit.MapKit';
 import { common, bundleManager } from '@kit.AbilityKit';
 import { image } from '@kit.ImageKit';
 import { wgs84ToGcj02, LatLon, distanceKm } from '../geo/Coord';
+import { I18n } from '../../common/I18n';
 
 /** 端内驾车路线规划结果 */
 export class PlannedRoute {
@@ -39,10 +40,12 @@ export class MapNavigation {
   /** 格式化时长（s → 42 分钟 / 1 小时 26 分） */
   static formatDuration(sec: number): string {
     const mins: number = Math.max(1, Math.round(sec / 60));
-    if (mins < 60) return mins.toString() + ' 分钟';
+    if (mins < 60) return I18n.tf('dur_min', mins.toString());
     const h: number = Math.floor(mins / 60);
     const rem: number = mins % 60;
-    return rem > 0 ? (h.toString() + ' 小时 ' + rem.toString() + ' 分') : (h.toString() + ' 小时');
+    return rem > 0
+      ? I18n.tf('dur_hr_min', h.toString(), rem.toString())
+      : I18n.tf('dur_hr', h.toString());
   }
 
   /**
@@ -63,7 +66,7 @@ export class MapNavigation {
     const params: navi.DrivingRouteParams = {
       origins: [{ latitude: orig.lat, longitude: orig.lon }],
       destination: { latitude: dest.lat, longitude: dest.lon },
-      language: 'zh_CN'
+      language: I18n.mapLanguage()
     };
     const res: navi.RouteResult = await navi.getDrivingRoutes(ctx, params);
     if (res === undefined || res.routes === undefined || res.routes.length === 0) {
@@ -112,22 +115,22 @@ export class MapNavigation {
   /** 检测当前设备可用的导航应用列表 */
   static detectApps(): NaviAppOption[] {
     const list: NaviAppOption[] = [
-      new NaviAppOption('petal_navi', '华为花瓣地图 · 直接导航', '系统原生拉起，推荐'),
-      new NaviAppOption('petal_plan', '华为花瓣地图 · 路线规划', '先查看多条路线与路况')
+      new NaviAppOption('petal_navi', I18n.t('navi_petal_navi'), I18n.t('navi_petal_navi_sub')),
+      new NaviAppOption('petal_plan', I18n.t('navi_petal_plan'), I18n.t('navi_petal_plan_sub'))
     ];
     try {
       if (bundleManager.canOpenLink('amapuri://route/plan/')) {
-        list.push(new NaviAppOption('amap', '高德地图', '驾车路线规划'));
+        list.push(new NaviAppOption('amap', I18n.t('navi_amap'), I18n.t('navi_drive_sub')));
       }
     } catch (e) {}
     try {
       if (bundleManager.canOpenLink('baidumap://map/direction')) {
-        list.push(new NaviAppOption('baidu', '百度地图', '驾车路线规划'));
+        list.push(new NaviAppOption('baidu', I18n.t('navi_baidu'), I18n.t('navi_drive_sub')));
       }
     } catch (e) {}
     try {
       if (bundleManager.canOpenLink('qqmap://map/routeplan')) {
-        list.push(new NaviAppOption('qqmap', '腾讯地图', '驾车路线规划'));
+        list.push(new NaviAppOption('qqmap', I18n.t('navi_qq'), I18n.t('navi_drive_sub')));
       }
     } catch (e) {}
     return list;
@@ -220,7 +223,7 @@ export class MapNavigation {
     destLatWgs: number, destLonWgs: number, destName: string
   ): Promise<boolean> {
     const gcj: LatLon = wgs84ToGcj02(destLatWgs, destLonWgs);
-    const safeName: string = destName.length > 0 ? destName : '观星目的地';
+    const safeName: string = destName.length > 0 ? destName : I18n.t('navi_dest_default');
     const encName: string = encodeURIComponent(safeName);
 
     if (appId === 'petal_navi') {

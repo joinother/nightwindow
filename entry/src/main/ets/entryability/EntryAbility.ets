@@ -1,9 +1,10 @@
-import { AbilityConstant, UIAbility, Want } from '@kit.AbilityKit';
+import { AbilityConstant, Configuration, ConfigurationConstant, UIAbility, Want } from '@kit.AbilityKit';
 import { window } from '@kit.ArkUI';
 import { errorManager } from '@kit.AbilityKit';
-import { ConfigurationConstant } from '@kit.AbilityKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { Logger } from '../common/Logger';
+import { I18n } from '../common/I18n';
+import { WidgetStore } from '../common/WidgetStore';
 
 export default class EntryAbility extends UIAbility {
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
@@ -23,6 +24,8 @@ export default class EntryAbility extends UIAbility {
       console.warn('errorManager hook failed');
     }
     Logger.info('EntryAbility onCreate');
+    I18n.init(this.context);
+    AppStorage.setOrCreate('sysLangEpoch', 0);
     try {
       this.context.getApplicationContext()
         .setColorMode(ConfigurationConstant.ColorMode.COLOR_MODE_DARK);
@@ -60,6 +63,14 @@ export default class EntryAbility extends UIAbility {
     } catch (e) {
       Logger.error('applyImmersive failed: ' + JSON.stringify(e));
     }
+  }
+
+  onConfigurationUpdate(newConfig: Configuration): void {
+    const langTag: string = newConfig.language !== undefined ? newConfig.language : '';
+    I18n.syncFromSystemTag(langTag);
+    const prev: number = AppStorage.get<number>('sysLangEpoch') ?? 0;
+    AppStorage.setOrCreate('sysLangEpoch', prev + 1);
+    WidgetStore.repushInCurrentLang(this.context);
   }
 
   onNewWant(want: Want, launchParam: AbilityConstant.LaunchParam): void {

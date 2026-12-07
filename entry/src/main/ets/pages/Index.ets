@@ -1,11 +1,13 @@
 import { TonightViewModel, DayScore, CITIES } from '../viewmodel/TonightViewModel';
 import { ScoreResult, City, DayData } from '../core/data/Models';
 import { DarkHint, resolveDarkHintName } from '../core/data/DarkSites';
-import { FeedbackStore } from '../common/FeedbackStore';
+import { FeedbackStats, FeedbackStore } from '../common/FeedbackStore';
 import { FavoritePlace, FavoriteStore } from '../common/FavoriteStore';
 import { WindowReminder, ReminderOutcome } from '../common/WindowReminder';
 import { WidgetSnapshot, WidgetStore } from '../common/WidgetStore';
-import { setCloudBias } from '../core/score/Score';
+import { LocationStore, SavedLocation } from '../common/LocationStore';
+import { I18n, LangCode, LangOption, LangPref, SUPPORTED_LANGS } from '../common/I18n';
+import { getCloudBias, setCloudBias } from '../core/score/Score';
 import { FeedbackUploader } from '../common/FeedbackUploader';
 import { WeatherRepo } from '../core/weather/WeatherRepo';
 import { WeatherBundle } from '../core/weather/WeatherTypes';
@@ -39,7 +41,14 @@ struct Index {
   // —— 弹层与地图状态（V2：@Local）——
   @Local showSheet: boolean = false;
   @Local showMap: boolean = false;
+  @Local langEpoch: number = 0;
+  @Local curLang: LangCode = 'zh-Hans';
+  @Local curLangPref: LangPref = 'auto';
+  @Local showLangPicker: boolean = false;
   @Local shareStats: boolean = true;
+  @Local fbTodayVal: number = -1;
+  @Local fbCount: number = 0;
+  @Local fbBias: number = 0;
   @Local gridLoading: boolean = false;
   @Local gridHint: string = '';
   @Local mapError: string = '';
@@ -88,6 +97,7 @@ struct Index {
   // —— 定位 ——
   private userLat: number = 0;
   private userLon: number = 0;
+  @Local locMode: string = 'auto'; // 'auto' = 启动自动跟随 GPS；'manual' = 重启保留用户手动所选地点
   @Local locating: boolean = false;
   @Local locHint: string = '';
   @Local locAccuracy: number = -1;
@@ -184,6 +194,9 @@ struct Index {
   private lastAvgDark: number = 82;
   private sampleCount: number = 0;
   private gridSeq: number = 0;
+  private locActionSeq: number = 0;
+  private userDraggedMap: boolean = false;
+  private lastSysLangEpoch: number = 0;
   private ignoreIdleUntil: number = 0;
   private searchSeq: number = 0;
   private searchTimer: number = -1;
@@ -195,6 +208,7 @@ struct Index {
   private minuteTimer: number = -1;
   private mapMoveStartCb: Callback<number> = () => {};
   private mapIdleCb: Callback<void> = () => {};
+  private mapMyLocCb: Callback<void> = () => {};
 
   @Computed
   get result(): ScoreResult {
@@ -228,6 +242,38 @@ struct Index {
     return this.viewportW > 0 && this.viewportW < 330;
   }
 
+  private tr(key: string): string {
+    const _e: number = this.langEpoch;
+    return I18n.tFor(this.curLang, key);
+  }
+
+  private trf(key: string, a0?: string, a1?: string, a2?: string): string {
+    const _e: number = this.langEpoch;
+    return I18n.tfFor(this.curLang, key, a0, a1, a2);
+  }
+
+  /** 即时切换应用与桌面卡片语言（零重启，同步全部界面、逆地理地名与桌面卡片） */
+  private switchLanguage(pref: LangPref): void {
+    const ctx: common.Context = getContext(this) as common.Context;
+    const nextLang: LangCode = I18n.setPref(ctx, pref);
+    this.curLang = nextLang;
+    this.curLangPref = pref;
+    this.langEpoch++;
+    this.vm.langEpoch++;
+    this.refreshPrompt = I18n.tFor(nextLang, 'pull_to_refresh');
+    this.vm.refresh();
+    this.syncDarkHintName();
+    if (this.vm.cityIndex < 0 && (this.vm.city.lat !== 0 || this.vm.city.lon !== 0)) {
+      this.reverseGeocodePlace(this.vm.city.lat, this.vm.city.lon);
+    }
+    this.syncThemeBg(false);
+    // 无论当前停留在哪一晚，切语言后立即强制把新语言同步到所有桌面卡片
+    if (this.vm.dayOffset !== 0) {
+      WidgetStore.repushInCurrentLang(ctx);
+    }
+    this.showLangPicker = false;
+  }
+
   /** 下拉刷新：先过限流，再强制绕缓存重取 */
   private async pullToRefresh(): Promise<void> {
     if (this.refreshBusy) return;
@@ -237,10 +283,10 @@ struct Index {
     if (gate['ok'] !== 1) {
       this.refreshing = false;
       this.refreshBusy = false;
-      this.refreshPrompt = '下拉刷新';
+      this.refreshPrompt = I18n.t('pull_to_refresh');
       this.showHint(gate['waitMin'] < 0
-        ? '今天刷新次数已用完'
-        : ('刚更新过 · ' + gate['waitMin'].toString() + ' 分钟后再试'));
+        ? I18n.t('refresh_limit_day')
+        : I18n.tf('refresh_wait_min', gate['waitMin'].toString()));
       return;
     }
     this.refreshing = true;
@@ -256,12 +302,12 @@ struct Index {
       ok = false;
     }
     this.refreshPrompt = ok
-      ? (this.vm.weatherStale ? '已用缓存更新' : '刷新成功')
-      : (this.vm.weatherDegraded === 'quota' ? '今日气象额度已用完' : '刷新失败');
+      ? (this.vm.weatherStale ? I18n.t('refresh_cached') : I18n.t('refresh_ok'))
+      : (this.vm.weatherDegraded === 'quota' ? I18n.t('refresh_quota') : I18n.t('refresh_fail'));
     setTimeout(() => {
       this.refreshing = false;
       this.refreshBusy = false;
-      this.refreshPrompt = '下拉刷新';
+      this.refreshPrompt = I18n.t('pull_to_refresh');
     }, 900);
   }
 
@@ -379,14 +425,63 @@ struct Index {
   private async applyLearnedBias(): Promise<void> {
     try {
       const ctx: common.Context = getContext(this) as common.Context;
-      const b: number = await FeedbackStore.cloudBias(ctx);
-      if (b !== 0) {
-        setCloudBias(b);
+      const st: FeedbackStats = await FeedbackStore.stats(ctx);
+      this.fbCount = st.count;
+      this.fbBias = st.bias;
+      this.fbTodayVal = await FeedbackStore.get(ctx, TonightViewModel.todayKey());
+      setCloudBias(st.bias);
+      if (st.bias !== 0) {
         this.vm.refresh();
-        Logger.info('cloud bias applied: ' + b.toFixed(1));
+        Logger.info('cloud bias applied: ' + st.bias.toFixed(1));
       }
     } catch (e) {
       console.warn('applyLearnedBias failed');
+    }
+  }
+
+  /** 记录今晚天空实况（0 全晴 / 1 少云 / 2 多云 / 3 阴天），实时更新本地云量偏差并按设置决定是否匿名上报 */
+  private async recordTonightFeedback(val: number): Promise<void> {
+    try {
+      const ctx: common.Context = getContext(this) as common.Context;
+      const key: string = TonightViewModel.todayKey();
+      // 还原未经偏置调整的原始预报云量，防止重复校准叠加漂移
+      const rawPredicted: number = Math.max(0, Math.min(100, Math.round(this.result.cloudPct - getCloudBias())));
+      await FeedbackStore.save(ctx, key, val, rawPredicted, this.vm.city.lat, this.vm.city.lon);
+      this.fbTodayVal = val;
+      const st: FeedbackStats = await FeedbackStore.stats(ctx);
+      this.fbCount = st.count;
+      this.fbBias = st.bias;
+      setCloudBias(st.bias);
+      this.vm.refresh();
+      this.syncThemeBg(false);
+      if (st.count >= 3) {
+        const biasStr: string = (st.bias > 0 ? '+' : '') + st.bias.toString();
+        this.showHint(I18n.tfFor(this.curLang, 'fb_saved_calibrated', st.count.toString(), biasStr));
+      } else {
+        this.showHint(I18n.tfFor(this.curLang, 'fb_saved_progress', st.count.toString()));
+      }
+      if (this.shareStats) {
+        this.flushFeedback();
+      }
+    } catch (e) {
+      console.warn('recordTonightFeedback failed');
+    }
+  }
+
+  /** 清空本地实况样本并归零云量偏置 */
+  private async resetFeedbackCalibration(): Promise<void> {
+    try {
+      const ctx: common.Context = getContext(this) as common.Context;
+      await FeedbackStore.clearAll(ctx);
+      this.fbTodayVal = -1;
+      this.fbCount = 0;
+      this.fbBias = 0;
+      setCloudBias(0);
+      this.vm.refresh();
+      this.syncThemeBg(false);
+      this.showHint(I18n.tFor(this.curLang, 'fb_cleared'));
+    } catch (e) {
+      console.warn('resetFeedbackCalibration failed');
     }
   }
 
@@ -403,6 +498,7 @@ struct Index {
     try {
       const ctx: common.Context = getContext(this) as common.Context;
       await FeedbackUploader.setShare(ctx, on);
+      this.showHint(I18n.tFor(this.curLang, on ? 'fb_share_on_hint' : 'fb_share_off_hint'));
       if (on) this.flushFeedback();
     } catch (e) {
       console.warn('toggleShare failed');
@@ -420,7 +516,7 @@ struct Index {
   /** 将当前选中夜的最佳观测窗口加入系统日历并提前 30 分钟提醒（Calendar Kit 零审批） */
   private async scheduleWindowReminder(): Promise<void> {
     if (this.vm.isAstroOnly || this.result.window === null) {
-      this.showHint('当晚暂无可提醒的观测窗口');
+      this.showHint(I18n.t('no_window_remind'));
       return;
     }
     const ctx: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
@@ -456,8 +552,9 @@ struct Index {
     }
   }
 
-  /** 启动时仅在已获授权的前提下静默定位到区/街道，不弹窗打扰 */
+  /** 启动时仅在已获授权的前提下静默定位：auto 模式下更新观测点；manual 模式下仅静默缓存 GPS 起点供路线规划，绝不覆盖用户手动所选地址 */
   private async autoLocateIfGranted(): Promise<void> {
+    const seq: number = this.locActionSeq;
     try {
       const info: bundleManager.BundleInfo = bundleManager.getBundleInfoForSelfSync(
         bundleManager.BundleFlag.GET_BUNDLE_INFO_WITH_APPLICATION);
@@ -473,7 +570,11 @@ struct Index {
 
       try {
         const last: geoLocationManager.Location = geoLocationManager.getLastLocation();
-        this.applyLocatedPosition(last.latitude, last.longitude, fineOk ? last.accuracy : -1);
+        this.gpsLat = last.latitude;
+        this.gpsLon = last.longitude;
+        if (seq === this.locActionSeq && this.locMode === 'auto' && !this.showMap) {
+          this.applyLocatedPosition(last.latitude, last.longitude, fineOk ? last.accuracy : -1);
+        }
       } catch (e) {
         // 无缓存位置
       }
@@ -488,20 +589,58 @@ struct Index {
       const loc: geoLocationManager.Location = await geoLocationManager.getCurrentLocation(req);
       this.gpsLat = loc.latitude;
       this.gpsLon = loc.longitude;
-      // 若启动期间用户已手动在地图/搜索/城市条选定了其他位置，不再用延迟返回的静默 GPS 覆盖用户选择
-      if (this.locSource === '地图选点' || this.locSource === '搜索选点'
-        || this.locSource === '收藏地点' || this.showMap) return;
+      // 若期间用户已切到手动选点、拖图、搜地或打开地图，绝不用延迟返回的静默 GPS 覆盖用户选择
+      if (seq !== this.locActionSeq || this.locMode !== 'auto' || this.locSource === '地图选点'
+        || this.locSource === '搜索选点' || this.locSource === '收藏地点' || this.showMap) return;
       this.applyLocatedPosition(loc.latitude, loc.longitude, fineOk ? loc.accuracy : -1);
     } catch (e) {
       // 静默定位失败不影响默认城市
     }
   }
 
-  /** 两档一次性定位：缓存秒出 + 精确静默更新 + 逆地理编码精确到区/街道 */
+  /** 启动第 0 帧恢复上次保存的地点与模式 */
+  private restoreSavedLocation(ctx: common.Context): void {
+    const saved: SavedLocation | null = LocationStore.readSync(ctx);
+    if (saved === null) return;
+    this.locMode = saved.mode === 'manual' ? 'manual' : 'auto';
+    this.locSource = saved.source || '';
+    if (saved.cityIndex >= 0 && saved.cityIndex < CITIES.length) {
+      this.userLat = 0;
+      this.userLon = 0;
+      this.vm.setCity(saved.cityIndex);
+    } else {
+      this.userLat = saved.lat;
+      this.userLon = saved.lon;
+      this.vm.setCustomLocation(saved.name, saved.lat, saved.lon, saved.bortle);
+    }
+  }
+
+  /** 将当前地点与定位模式落盘（退出重开 App 生效） */
+  private persistCurrentLocation(): void {
+    try {
+      const ctx: common.Context = getContext(this) as common.Context;
+      const loc: SavedLocation = {
+        mode: this.locMode,
+        name: this.vm.city.name,
+        lat: this.vm.city.lat,
+        lon: this.vm.city.lon,
+        bortle: this.vm.city.bortle,
+        cityIndex: this.vm.cityIndex,
+        source: this.locSource
+      };
+      LocationStore.saveSync(ctx, loc);
+    } catch (e) {
+      console.warn('persistCurrentLocation failed');
+    }
+  }
+
+  /** 两档一次性定位（仅由用户主动点击右下角定位按钮触发，完全符合按需授权合规规范） */
   private async useMyLocation(): Promise<void> {
-    if (this.locating) return;
+    if (this.locating && this.locMode === 'auto') return;
     this.locating = true;
-    this.locHint = '定位中…';
+    this.locHint = I18n.t('locating');
+    let seq: number = -1;
+    let appliedCached: boolean = false;
     try {
       const ctx: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
       const perms: Permissions[] = [
@@ -513,14 +652,34 @@ struct Index {
       const coarseOk: boolean = res.authResults.length > 0 && res.authResults[0] === 0;
       const fineOk: boolean = res.authResults.length > 1 && res.authResults[1] === 0;
       if (!coarseOk) {
-        this.locHint = '未授权 · 可手动点选城市';
+        this.locHint = I18n.t('loc_denied_short');
+        this.showHint(I18n.t('loc_denied_hint'));
         this.locating = false;
         return;
       }
 
+      seq = ++this.locActionSeq;
+      this.locMode = 'auto';
+      this.userDraggedMap = false;
+      this.clearRoute();
+      if (this.mapCtl !== null) {
+        try {
+          this.mapCtl.setMyLocationEnabled(true);
+        } catch (e) {
+          console.warn('setMyLocationEnabled after grant failed');
+        }
+      }
+
       try {
         const last: geoLocationManager.Location = geoLocationManager.getLastLocation();
-        this.applyLocatedPosition(last.latitude, last.longitude, fineOk ? last.accuracy : -1);
+        if (this.mapCtl !== null) {
+          try { this.mapCtl.setMyLocation(last); } catch (e) {}
+        }
+        if (seq === this.locActionSeq && this.locMode === 'auto') {
+          this.applyLocatedPosition(last.latitude, last.longitude, fineOk ? last.accuracy : -1);
+          this.showHint(I18n.t('loc_returned'));
+          appliedCached = true;
+        }
       } catch (e) {
         // 无缓存跳过
       }
@@ -533,12 +692,30 @@ struct Index {
         timeoutMs: 8000
       };
       const loc: geoLocationManager.Location = await geoLocationManager.getCurrentLocation(req);
+      // 始终静默缓存最新 GPS 供路线规划起点使用
+      this.gpsLat = loc.latitude;
+      this.gpsLon = loc.longitude;
+      if (this.mapCtl !== null) {
+        try { this.mapCtl.setMyLocation(loc); } catch (e) {}
+      }
+      // 关键防竞态：若等待高精度定位期间用户已拖动地图、选了新城市或切为手动模式，绝不回弹覆盖用户所选位置
+      if (seq !== this.locActionSeq || this.locMode !== 'auto') {
+        return;
+      }
       this.applyLocatedPosition(loc.latitude, loc.longitude, fineOk ? loc.accuracy : -1);
+      if (!appliedCached) {
+        this.showHint(I18n.t('loc_returned'));
+      }
     } catch (e) {
-      const err = e as BusinessError;
-      this.locHint = '定位失败 ' + err.code;
+      if (seq === this.locActionSeq && !appliedCached) {
+        const err = e as BusinessError;
+        this.locHint = I18n.tf('loc_fail_code', err.code.toString());
+        this.showHint(I18n.t('loc_fail_hint'));
+      }
     } finally {
-      this.locating = false;
+      if (seq === -1 || seq === this.locActionSeq) {
+        this.locating = false;
+      }
     }
   }
 
@@ -555,24 +732,26 @@ struct Index {
       this.locHint = '±' + Math.round(accuracy).toString() + ' m';
     } else {
       this.locSource = '城市级';
-      this.locHint = '城市级';
+      this.locHint = I18n.t('loc_city');
     }
 
     // 兜底名：若已有解析出的街道名且位移 < 0.5km 则保留，否则先用最近城市过渡
-    let fallbackName: string = this.vm.cityIndex === -1 && movedKm < 0.5 ? this.vm.city.name : '当前位置';
-    if (fallbackName === '当前位置') {
+    const curLocLabel: string = I18n.t('loc_current');
+    let fallbackName: string = this.vm.cityIndex === -1 && movedKm < 0.5 ? this.vm.city.name : curLocLabel;
+    if (fallbackName === curLocLabel) {
       let bestKm: number = 1e9;
       for (const c of CITIES) {
         const km: number = distanceKm(lat, lon, c.lat, c.lon);
         if (km < bestKm) {
           bestKm = km;
-          if (km < 80) fallbackName = c.name;
+          if (km < 80) fallbackName = I18n.cityName(c.name);
         }
       }
     }
 
     const bortle: number = IndexGrid.bortleAt(lat, lon, 6);
     this.vm.setCustomLocation(fallbackName, lat, lon, bortle);
+    this.persistCurrentLocation();
     this.syncDarkHintName();
     this.syncThemeBg(true);
     if (movedKm >= 1) {
@@ -600,7 +779,7 @@ struct Index {
       const req: geoLocationManager.ReverseGeoCodeRequest = {
         latitude: lat,
         longitude: lon,
-        locale: 'zh',
+        locale: I18n.geoLocale(),
         maxItems: 1
       };
       geoLocationManager.getAddressesFromLocation(req,
@@ -641,6 +820,7 @@ struct Index {
           }
           if (label.length > 0 && this.vm.cityIndex === -1) {
             this.vm.updateCityName(label);
+            this.persistCurrentLocation();
             if (this.vm.dayOffset === 0) this.pushWidgetSnapshot();
             console.info('NightWindow geocode -> ' + label);
           }
@@ -657,15 +837,19 @@ struct Index {
     this.loadAllWeather(false);
   }
 
-  /** 手动选择城市时清除旧定位点，若地图正开着则直接飞过去重绘 */
+  /** 手动选择城市时切换为 manual 模式并落盘，退出重开后保持所选城市 */
   private selectManualCity(i: number): void {
+    this.locActionSeq++;
+    this.locMode = 'manual';
+    this.userDraggedMap = false;
     this.userLat = 0;
     this.userLon = 0;
-    this.locSource = '';
+    this.locSource = '快捷城市';
     this.locAccuracy = -1;
     this.locHint = '';
     this.clearRoute();
     this.applyCity(i);
+    this.persistCurrentLocation();
     this.syncDarkHintName();
     if (this.showMap && this.mapCtl !== null) {
       this.flyMapTo(this.vm.city.lat, this.vm.city.lon, 9);
@@ -675,6 +859,7 @@ struct Index {
   /** 地图平滑飞到指定 WGS-84 坐标并触发重采样 */
   private flyMapTo(latWgs: number, lonWgs: number, zoom: number): void {
     if (this.mapCtl === null) return;
+    this.userDraggedMap = false;
     this.ignoreIdleUntil = Date.now() + 950;
     const g: LatLon = wgs84ToGcj02(latWgs, lonWgs);
     try {
@@ -743,6 +928,9 @@ struct Index {
     this.searchText = '';
     this.searchResults = [];
 
+    this.locActionSeq++;
+    this.locMode = 'manual';
+    this.userDraggedMap = false;
     this.userLat = c.latWgs;
     this.userLon = c.lonWgs;
     this.locSource = '搜索选点';
@@ -751,6 +939,7 @@ struct Index {
     this.clearRoute();
     const bortle: number = IndexGrid.bortleAt(c.latWgs, c.lonWgs, c.bortle);
     this.vm.setCustomLocation(c.name, c.latWgs, c.lonWgs, bortle);
+    this.persistCurrentLocation();
     this.syncDarkHintName();
     this.syncThemeBg(true);
     this.vm.setWeek([]);
@@ -793,11 +982,14 @@ struct Index {
     this.getUIContext().animateTo({ duration: 220, curve: Curve.EaseOut }, () => {
       this.favorites = next;
     });
-    this.showHint(wasSaved ? ('已取消收藏 · ' + this.vm.city.name) : ('已收藏 · ' + this.vm.city.name));
+    this.showHint(wasSaved ? I18n.tf('fav_removed', this.vm.city.name) : I18n.tf('fav_added', this.vm.city.name));
   }
 
-  /** 切换到指定收藏地点 */
+  /** 切换到指定收藏地点（切为 manual 模式并持久化） */
   private pickFavorite(fp: FavoritePlace): void {
+    this.locActionSeq++;
+    this.locMode = 'manual';
+    this.userDraggedMap = false;
     this.userLat = fp.lat;
     this.userLon = fp.lon;
     this.locSource = '收藏地点';
@@ -806,6 +998,7 @@ struct Index {
     this.clearRoute();
     const bortle: number = IndexGrid.bortleAt(fp.lat, fp.lon, fp.bortle);
     this.vm.setCustomLocation(fp.name, fp.lat, fp.lon, bortle);
+    this.persistCurrentLocation();
     this.syncDarkHintName();
     this.syncThemeBg(true);
     this.vm.setWeek([]);
@@ -893,12 +1086,12 @@ struct Index {
       const origin: LatLon | null = await this.resolveOriginWgs();
       if (seq !== this.routeSeq || this.mapCtl === null) return;
       if (origin === null) {
-        this.routeError = '请先开启定位以获取出发地';
+        this.routeError = I18n.t('route_need_loc');
         this.routePlanning = false;
         return;
       }
       if (distanceKm(origin.lat, origin.lon, destLatWgs, destLonWgs) < 0.2) {
-        this.routeError = '目的地就在当前位置附近，拖动图钉到其他地点即可规划路线';
+        this.routeError = I18n.t('route_too_close');
         this.routePlanning = false;
         return;
       }
@@ -907,7 +1100,7 @@ struct Index {
         ctx, origin.lat, origin.lon, destLatWgs, destLonWgs, destName);
       if (seq !== this.routeSeq || this.mapCtl === null || !this.showMap) return;
       if (planned === null) {
-        this.routeError = '暂无法规划驾车路线（可能跨海或超出道路范围）';
+        this.routeError = I18n.t('route_unavail');
         this.routePlanning = false;
         return;
       }
@@ -940,7 +1133,7 @@ struct Index {
         zIndex: 12,
         clickable: false,
         annotations: [{
-          content: '终点 · ' + destName,
+          content: I18n.tf('route_dest', destName),
           color: 0xFFFFFFFF,
           fontSize: 13,
           strokeColor: 0xDD0A0A0A,
@@ -949,7 +1142,7 @@ struct Index {
       };
       this.routeEndMarker = await this.mapCtl.addMarker(markerOpts);
       this.getUIContext().animateTo({ duration: 220, curve: Curve.EaseOut }, () => {
-        this.routeInfo = '驾车约 ' + planned.durationText + ' · ' + planned.distanceText;
+        this.routeInfo = I18n.tf('route_drive', planned.durationText, planned.distanceText);
       });
 
       // 自动缩放视口完整框住起终点路线，并短暂屏蔽图钉重选
@@ -971,7 +1164,7 @@ struct Index {
       this.mapCtl.animateCamera(map.newLatLngBounds(bounds, 100), 420);
     } catch (e) {
       if (seq === this.routeSeq) {
-        this.routeError = '路线规划暂不可用，可直接点「导航」跳转地图软件';
+        this.routeError = I18n.t('route_err');
       }
     } finally {
       if (seq === this.routeSeq) {
@@ -982,11 +1175,15 @@ struct Index {
 
   /** 从「最近暗夜」一键打开地图并规划驾车路线 */
   private openMapWithDarkSite(hint: DarkHint): void {
+    this.locActionSeq++;
+    this.locMode = 'manual';
+    this.userDraggedMap = false;
     this.userLat = hint.lat;
     this.userLon = hint.lon;
     this.locSource = '地图选点';
     this.locAccuracy = -1;
     this.vm.setCustomLocation(hint.name, hint.lat, hint.lon, hint.bortle);
+    this.persistCurrentLocation();
     this.syncDarkHintName();
     this.syncThemeBg(true);
     this.vm.setWeek([]);
@@ -999,7 +1196,7 @@ struct Index {
   private openNaviPicker(latWgs: number, lonWgs: number, name: string): void {
     this.naviDestLat = latWgs;
     this.naviDestLon = lonWgs;
-    this.naviDestName = name.length > 0 ? name : '观星目的地';
+    this.naviDestName = name.length > 0 ? name : I18n.t('navi_dest_default');
     this.naviApps = MapNavigation.detectApps();
     this.naviClosing = false;
     this.naviPickerAnim = 0;
@@ -1035,7 +1232,7 @@ struct Index {
     const ok: boolean = await MapNavigation.launchApp(
       ctx, appId, this.naviDestLat, this.naviDestLon, this.naviDestName);
     if (!ok) {
-      this.showHint('未检测到该导航应用，请安装后重试');
+      this.showHint(I18n.t('navi_not_found'));
     }
   }
 
@@ -1063,30 +1260,44 @@ struct Index {
       const ctx: common.Context = getContext(this) as common.Context;
       const astroOnly: boolean = this.vm.isAstroOnly;
       const winText: string = astroOnly
-        ? '离线天文模式'
+        ? I18n.t('astro_only_mode')
         : (this.result.window !== null
           ? this.result.window.text
-          : (this.result.wet ? '今夜有雨' : '今晚无窗口'));
+          : (this.result.wet ? I18n.t('rain_card') : I18n.t('no_window_card')));
       const moonPct: number = Math.round(this.result.moonIllum * 100);
+      const moonBrief: string = this.vm.moonPhaseLabel + ' ' + moonPct.toString() + '%';
+      const shortMeta: string = astroOnly
+        ? (moonBrief + ' · B' + this.vm.city.bortle.toString())
+        : (I18n.tf('card_cloud_val', Math.round(this.result.cloudPct).toString()) + ' · ' + moonBrief);
       const snap: WidgetSnapshot = {
         city: WidgetStore.cleanCityName(this.cityName2),
         shortCity: WidgetStore.makeShortCity(this.cityName2),
+        rawCity: this.vm.city.name,
         lat: this.vm.city.lat,
         lon: this.vm.city.lon,
         bortle: this.vm.city.bortle,
         scoreText: astroOnly ? '--' : this.result.total.toString(),
         scoreVal: astroOnly ? -1 : this.result.total,
         mwVal: astroOnly ? -1 : this.vm.mwScore,
-        mwText: astroOnly ? '离线天文' : ('银河 ' + this.vm.mwScore.toString()),
-        grade: astroOnly ? '离线' : this.result.grade,
+        mwText: astroOnly ? I18n.t('astro_only_badge') : I18n.tf('card_mw_val', this.vm.mwScore.toString()),
+        grade: astroOnly ? I18n.t('astro_only_badge') : this.result.grade,
         gradeColor: astroOnly ? '#9CA3AF' : this.gradeColor(this.result.total),
         windowText: winText,
         sunText: this.vm.sunRiseSetText,
         astroText: this.vm.astroNightText,
-        moonText: this.vm.moonPhaseLabel + ' ' + moonPct.toString() + '% · ' + this.result.targetName,
+        moonText: moonBrief + ' · ' + this.result.targetName,
+        shortMeta: shortMeta,
         bgIndex: this.vm.theme.bgIndex,
         dateKey: TonightViewModel.todayKey(),
-        updatedClock: this.clock.length > 0 ? this.clock : WidgetStore.nowClock()
+        updatedClock: this.clock.length > 0 ? this.clock : WidgetStore.nowClock(),
+        astroOnly: astroOnly,
+        wet: this.result.wet,
+        hasWindow: this.result.window !== null && !this.result.wet,
+        rawWindowText: this.result.window !== null ? this.result.window.text : '',
+        cloudPct: this.result.cloudPct,
+        moonAge: this.result.moonAge,
+        moonIllum: this.result.moonIllum,
+        rawTarget: this.result.rawTargetName
       };
       WidgetStore.syncFromApp(ctx, snap);
     } catch (e) {
@@ -1331,7 +1542,7 @@ struct Index {
         };
         await this.commitOverlays(ctrl, [westSpec, eastSpec], [westPm, eastPm],
           true, -85.05, 85.05, -180, 180);
-        this.gridHint = '全球暗夜光污染 · NASA VIIRS';
+        this.gridHint = I18n.t('grid_world');
         return;
       }
 
@@ -1412,7 +1623,7 @@ struct Index {
         clearTimeout(this.gridFetchTimer);
         this.gridFetchTimer = -1;
       }
-      this.gridHint = '已展示 VIIRS · 同步气象中…';
+      this.gridHint = I18n.t('grid_viirs_sync');
       this.gridFetchTimer = setTimeout(() => {
         this.gridFetchTimer = -1;
         this.fetchRegionalWeatherGrid(ctrl, seq, reqLatMin, reqLatMax, reqLonMin, reqLonMax);
@@ -1420,7 +1631,7 @@ struct Index {
     } catch (e) {
       const err = e as Error;
       console.error('NightWindow grid error: ' + err.message);
-      this.gridHint = '仅展示 VIIRS 光污染';
+      this.gridHint = I18n.t('grid_viirs_only');
       if (seq === this.gridSeq) {
         this.gridLoading = false;
       }
@@ -1435,7 +1646,7 @@ struct Index {
     if (seq !== this.gridSeq || !this.showMap || this.mapCtl !== ctrl) return;
     try {
       this.lastSampleTs = Date.now();
-      this.gridHint = '同步气象中…';
+      this.gridHint = I18n.t('grid_syncing');
 
       const ctx: common.Context = getContext(this) as common.Context;
       const n: number = 4;
@@ -1447,7 +1658,7 @@ struct Index {
       const quotaPaused: boolean = degraded === 'grid_paused' || degraded === 'quota';
       const okPts: GridPoint[] = pts.filter((g: GridPoint) => g.ok);
       if (okPts.length === 0) {
-        this.gridHint = quotaPaused ? '已保护单点额度 · 仅展示 VIIRS' : '仅展示 VIIRS 光污染';
+        this.gridHint = quotaPaused ? I18n.t('grid_quota_guard') : I18n.t('grid_viirs_only');
         return;
       }
 
@@ -1501,12 +1712,12 @@ struct Index {
       };
       await this.commitOverlays(ctrl, [wxSpec], [pm], false, swLat, neLat, swLon, neLon);
       this.gridHint = quotaPaused
-        ? '气象暂用缓存 · VIIRS 光污染'
-        : ('气象 × VIIRS · ' + okPts.length.toString() + '/' + pts.length.toString() + ' 点');
+        ? I18n.t('grid_cached')
+        : I18n.tf('grid_ok', okPts.length.toString(), pts.length.toString());
     } catch (e) {
       const err = e as Error;
       console.error('NightWindow grid error: ' + err.message);
-      this.gridHint = '仅展示 VIIRS 光污染';
+      this.gridHint = I18n.t('grid_viirs_only');
     } finally {
       if (seq === this.gridSeq) {
         this.gridLoading = false;
@@ -1514,40 +1725,60 @@ struct Index {
     }
   }
 
+  /** 将地图当前正中图钉落点提交为观测点（支持拖图停稳防抖提交 & 关图前强制立即落盘，避免快速关闭丢失拖图结果） */
+  private commitMapCenter(ctrl: map.MapComponentController, immediateWeather: boolean): void {
+    try {
+      const pos: mapCommon.CameraPosition = ctrl.getCameraPosition();
+      const wgs: LatLon = gcj02ToWgs84(pos.target.latitude, pos.target.longitude);
+      const movedFromCity: number = distanceKm(this.vm.city.lat, this.vm.city.lon, wgs.lat, wgs.lon);
+      this.userDraggedMap = false;
+      if (movedFromCity < 0.25) return;
+
+      const bortle: number = IndexGrid.bortleAt(wgs.lat, wgs.lon, 5);
+      this.locActionSeq++;
+      this.locMode = 'manual';
+      this.userLat = wgs.lat;
+      this.userLon = wgs.lon;
+      this.locSource = '地图选点';
+      this.locAccuracy = -1;
+      this.routeError = '';
+      this.vm.setCustomLocation(this.formatCoord(wgs.lat, wgs.lon), wgs.lat, wgs.lon, bortle);
+      this.persistCurrentLocation();
+      this.syncDarkHintName();
+      this.syncThemeBg(true);
+      this.reverseGeocodePlace(wgs.lat, wgs.lon);
+
+      if (immediateWeather) {
+        if (this.pinWeatherTimer > 0) { clearTimeout(this.pinWeatherTimer); this.pinWeatherTimer = -1; }
+        this.pinWeatherPending = false;
+        if (movedFromCity >= 1) {
+          this.vm.setWeek([]);
+          this.loadAllWeather(false);
+        }
+      } else if (movedFromCity >= 3) {
+        // 防抖 850ms 再拉气象：用户连续拖图找暗夜地时只更新地名与 Bortle，不连环打爆接口
+        this.pinWeatherPending = true;
+        if (this.pinWeatherTimer > 0) clearTimeout(this.pinWeatherTimer);
+        this.pinWeatherTimer = setTimeout(() => {
+          this.pinWeatherTimer = -1;
+          this.pinWeatherPending = false;
+          this.vm.setWeek([]);
+          this.loadAllWeather(false);
+        }, 850);
+      }
+    } catch (e) {
+      console.warn('NightWindow commitMapCenter failed');
+    }
+  }
+
   /** 地图停稳后：自动选中正中图钉落点 + 智能判断缓存命中再决定是否刷新热力图 */
   private handleMapSettled(ctrl: map.MapComponentController): void {
     if (!this.showMap || this.mapCtl !== ctrl) return;
     try {
-      const pos: mapCommon.CameraPosition = ctrl.getCameraPosition();
       const now: number = Date.now();
-
       // 1. 选点模式下（无激活路线时）用户手动拖动停止：图钉自动选中中心位置
-      if (now >= this.ignoreIdleUntil && this.routeInfo.length === 0) {
-        const wgs: LatLon = gcj02ToWgs84(pos.target.latitude, pos.target.longitude);
-        const movedFromCity: number = distanceKm(this.vm.city.lat, this.vm.city.lon, wgs.lat, wgs.lon);
-        if (movedFromCity >= 0.25) {
-          const bortle: number = IndexGrid.bortleAt(wgs.lat, wgs.lon, 5);
-          this.userLat = wgs.lat;
-          this.userLon = wgs.lon;
-          this.locSource = '地图选点';
-          this.locAccuracy = -1;
-          this.routeError = '';
-          this.vm.setCustomLocation(this.formatCoord(wgs.lat, wgs.lon), wgs.lat, wgs.lon, bortle);
-          this.syncDarkHintName();
-          this.syncThemeBg(true);
-          this.reverseGeocodePlace(wgs.lat, wgs.lon);
-          if (movedFromCity >= 3) {
-            // 防抖 850ms 再拉气象：用户连续拖图找暗夜地时只更新地名与 Bortle，不连环打爆接口
-            this.pinWeatherPending = true;
-            if (this.pinWeatherTimer > 0) clearTimeout(this.pinWeatherTimer);
-            this.pinWeatherTimer = setTimeout(() => {
-              this.pinWeatherTimer = -1;
-              this.pinWeatherPending = false;
-              this.vm.setWeek([]);
-              this.loadAllWeather(false);
-            }, 850);
-          }
-        }
+      if ((this.userDraggedMap || now >= this.ignoreIdleUntil) && this.routeInfo.length === 0) {
+        this.commitMapCenter(ctrl, false);
       }
 
       // 2. 交由 drawIndexGrid 内部做视口包含缓存判断：命中时 0 重载、0 网络请求
@@ -1562,6 +1793,7 @@ struct Index {
     this.sampleCount = 0;
     this.lastSampleTs = 0;
     this.pinDragging = false;
+    this.userDraggedMap = false;
     this.searchText = '';
     this.searchResults = [];
     this.clearRoute(false);
@@ -1588,6 +1820,10 @@ struct Index {
   private closeMap(): void {
     if (!this.showMap || this.mapClosing) return;
     this.mapClosing = true;
+    // 关键保护：若用户刚拖完地图就立刻点关闭（尚未熬完 320ms 停稳防抖），关图前先强制提交当前图钉中心
+    if (this.mapCtl !== null && this.userDraggedMap && this.routeInfo.length === 0) {
+      this.commitMapCenter(this.mapCtl, true);
+    }
     if (this.idleTimer > 0) { clearTimeout(this.idleTimer); this.idleTimer = -1; }
     if (this.gridFetchTimer > 0) { clearTimeout(this.gridFetchTimer); this.gridFetchTimer = -1; }
     if (this.pinWeatherTimer > 0) { clearTimeout(this.pinWeatherTimer); this.pinWeatherTimer = -1; }
@@ -1599,6 +1835,7 @@ struct Index {
     }
     this.gridSeq++;
     this.pinDragging = false;
+    this.userDraggedMap = false;
     this.searchResults = [];
     this.pendingRouteDest = null;
 
@@ -1615,12 +1852,16 @@ struct Index {
   }
 
   private finishCloseMap(): void {
+    this.showMap = false;
     this.clearRoute(false);
     if (this.mapCtl !== null) {
       try {
         const ev: map.MapEventManager = this.mapCtl.getEventManager();
-        ev.off('cameraMoveStart', this.mapMoveStartCb);
-        ev.off('cameraIdle', this.mapIdleCb);
+        // 关键：严禁把业务回调传给 ev.off(type, cb)！华为 MapKit 运行时在 off(type, cb) 中会触发传入的 cb，
+        // 导致关图瞬间误触发 myLocationButtonClick → 立刻弹回当前位置。不传第二参数即可注销全部监听。
+        ev.off('cameraMoveStart');
+        ev.off('cameraIdle');
+        ev.off('myLocationButtonClick');
       } catch (e) {
         console.warn('detach map camera listeners failed');
       }
@@ -1628,7 +1869,19 @@ struct Index {
     this.releaseHeatmap();
     this.mapCtl = null;
     this.mapClosing = false;
-    this.showMap = false;
+  }
+
+  /** 检查应用是否已获定位授权（不弹窗） */
+  private hasLocationPermission(): boolean {
+    try {
+      const info: bundleManager.BundleInfo = bundleManager.getBundleInfoForSelfSync(
+        bundleManager.BundleFlag.GET_BUNDLE_INFO_WITH_APPLICATION);
+      const at = abilityAccessCtrl.createAtManager();
+      return at.checkAccessTokenSync(info.appInfo.accessTokenId, 'ohos.permission.APPROXIMATELY_LOCATION')
+        === abilityAccessCtrl.GrantStatus.PERMISSION_GRANTED;
+    } catch (e) {
+      return false;
+    }
   }
 
   private mapCallback: (err: BusinessError, ctrl: map.MapComponentController) => void = (
@@ -1642,33 +1895,48 @@ struct Index {
     this.heatmapOverlays = [];
     this.worldOverlayActive = false;
     try {
-      ctrl.setMyLocationEnabled(true);
+      // 始终显示右下角原生定位按钮；仅在已获授权时开启蓝点图层，点击按钮时按需触发定位授权与切回自动跟随
+      ctrl.setMyLocationControlsEnabled(true);
+      if (this.hasLocationPermission()) {
+        ctrl.setMyLocationEnabled(true);
+      }
     } catch (e) {
-      console.warn('setMyLocationEnabled failed');
+      console.warn('setMyLocationControlsEnabled failed');
     }
     this.syncCompassPosition(ctrl);
 
-    // 绑定原生相机移动/停稳事件，驱动居中图钉动画与缩放跟手刷新
+    // 绑定原生相机移动/停稳与右下角定位按钮点击事件
     try {
       const ev: map.MapEventManager = ctrl.getEventManager();
-      this.mapMoveStartCb = (_reason: number) => {
-        if (!this.showMap) return;
+      this.mapMoveStartCb = (reason: number) => {
+        if (!this.showMap || this.mapClosing) return;
         this.pinDragging = true;
+        // reason === 1 表示用户手指直接拖动地图：立刻解除开图防误触锁，并作废任何飞行中的异步 GPS 定位回调
+        if (reason === 1) {
+          this.userDraggedMap = true;
+          this.ignoreIdleUntil = 0;
+          this.locActionSeq++;
+        }
         if (this.idleTimer > 0) { clearTimeout(this.idleTimer); this.idleTimer = -1; }
         if (this.gridFetchTimer > 0) { clearTimeout(this.gridFetchTimer); this.gridFetchTimer = -1; }
         if (this.pinWeatherTimer > 0) { clearTimeout(this.pinWeatherTimer); this.pinWeatherTimer = -1; }
         if (this.searchResults.length > 0) this.searchResults = [];
       };
       this.mapIdleCb = () => {
-        if (!this.showMap) return;
+        if (!this.showMap || this.mapClosing) return;
         this.pinDragging = false;
         if (this.idleTimer > 0) clearTimeout(this.idleTimer);
         this.idleTimer = setTimeout(() => {
           this.handleMapSettled(ctrl);
         }, 320);
       };
+      this.mapMyLocCb = () => {
+        if (!this.showMap || this.mapClosing) return;
+        this.useMyLocation();
+      };
       ev.on('cameraMoveStart', this.mapMoveStartCb);
       ev.on('cameraIdle', this.mapIdleCb);
+      ev.on('myLocationButtonClick', this.mapMyLocCb);
     } catch (e) {
       console.warn('bind map camera listeners failed');
     }
@@ -1799,6 +2067,12 @@ struct Index {
   }
 
   aboutToAppear(): void {
+    const ctx: common.Context = getContext(this) as common.Context;
+    this.curLang = I18n.init(ctx);
+    this.curLangPref = I18n.pref();
+    this.lastSysLangEpoch = AppStorage.get<number>('sysLangEpoch') ?? 0;
+    this.refreshPrompt = I18n.tFor(this.curLang, 'pull_to_refresh');
+    this.restoreSavedLocation(ctx);
     this.vm.refresh();
     this.syncThemeBg(false);
     this.applySafeInsets();
@@ -1806,13 +2080,13 @@ struct Index {
     this.applyLearnedBias();
     this.flushFeedback();
     // 异步解码全球离线 NASA VIIRS 光污染栅格（266KB，~30ms），就绪后立即用真实卫星 Bortle 与动态暗夜搜索重算
-    const ctx: common.Context = getContext(this) as common.Context;
     ViirsBortle.init(ctx).then((ready: boolean) => {
       if (ready) {
         const realBortle: number = IndexGrid.bortleAt(this.vm.city.lat, this.vm.city.lon, this.vm.city.bortle);
         this.vm.city.bortle = realBortle;
         this.vm.refresh();
         this.syncDarkHintName();
+        if (this.vm.dayOffset === 0) this.pushWidgetSnapshot();
       }
     });
     this.loadFavorites();
@@ -1822,6 +2096,23 @@ struct Index {
     this.updateClock();
     if (this.minuteTimer > 0) clearInterval(this.minuteTimer);
     this.minuteTimer = setInterval(() => { this.tickMinute(); }, 60000);
+  }
+
+  onPageShow(): void {
+    const sysEpoch: number = AppStorage.get<number>('sysLangEpoch') ?? 0;
+    if (sysEpoch !== this.lastSysLangEpoch) {
+      this.lastSysLangEpoch = sysEpoch;
+      if (I18n.pref() === 'auto') {
+        this.curLang = I18n.lang();
+        this.curLangPref = I18n.pref();
+        this.langEpoch++;
+        this.vm.langEpoch++;
+        this.refreshPrompt = I18n.tFor(this.curLang, 'pull_to_refresh');
+        this.vm.refresh();
+        this.syncDarkHintName();
+        this.syncThemeBg(false);
+      }
+    }
   }
 
   onBackPress(): boolean {
@@ -1936,9 +2227,9 @@ struct Index {
       .pullToRefresh(true)
       .onRefreshing(() => { this.pullToRefresh(); })
       .onStateChange((st: RefreshStatus) => {
-        if (st === RefreshStatus.Drag) this.refreshPrompt = '下拉刷新';
-        else if (st === RefreshStatus.OverDrag) this.refreshPrompt = '松手刷新';
-        else if (st === RefreshStatus.Refresh) this.refreshPrompt = '正在刷新…';
+        if (st === RefreshStatus.Drag) this.refreshPrompt = I18n.t('pull_to_refresh');
+        else if (st === RefreshStatus.OverDrag) this.refreshPrompt = I18n.t('release_to_refresh');
+        else if (st === RefreshStatus.Refresh) this.refreshPrompt = I18n.t('refreshing');
       })
 
       // —— 3. 居中从底向上弹出的「华为花瓣地图」浮窗框（点击城市名触发）——
@@ -2070,7 +2361,7 @@ struct Index {
               .backgroundColor(this.vm.isAstroOnly ? '#9CA3AF' : this.gradeColor(this.result.total))
               .animation({ duration: 240, curve: Curve.EaseOut })
             SmoothFadeText({
-              text: this.vm.isAstroOnly ? '离线天文' : this.result.grade,
+              text: this.vm.isAstroOnly ? this.tr('astro_only_badge') : this.result.grade,
               textSize: this.isMini ? 12 : 13,
               textColor: '#FFFFFF',
               weight: FontWeight.Medium
@@ -2083,8 +2374,8 @@ struct Index {
           .borderColor('#33FFFFFF')
 
           SmoothFadeText({
-            text: this.vm.isAstroOnly ? '气象预报暂不可用'
-              : (this.vm.dayOffset === 0 ? '今夜观星指数' : '当晚观星指数'),
+            text: this.vm.isAstroOnly ? this.tr('astro_only_title')
+              : (this.vm.dayOffset === 0 ? this.tr('tonight_index') : this.tr('night_index')),
             textSize: this.isMini ? 11 : 12,
             textColor: '#CCFFFFFF',
             spacing: 1,
@@ -2103,14 +2394,14 @@ struct Index {
               .textShadow({ radius: 30, color: '#000000' })
 
             Column({ space: 5 }) {
-              Text('月相 · 照亮 ' + Math.round(this.result.moonIllum * 100).toString() + '%')
+              Text(this.trf('moon_illum_line', Math.round(this.result.moonIllum * 100).toString()))
                 .fontSize(this.isMini ? 11 : 13)
                 .fontColor('#E6E6E6')
                 .textShadow({ radius: 8, color: '#B3000000' })
-              Text('月龄 ' + this.result.moonAge.toFixed(1) + ' 天 · '
+              Text(this.trf('moon_age_days', this.result.moonAge.toFixed(1)) + ' · '
                 + (this.result.moonAltDeg > 0
-                  ? ('高度 ' + Math.round(this.result.moonAltDeg).toString() + '°')
-                  : '已落下'))
+                  ? this.trf('alt_deg', Math.round(this.result.moonAltDeg).toString())
+                  : this.tr('below_horizon')))
                 .fontSize(this.isMini ? 10 : 11)
                 .fontColor('#B3B3B3')
                 .textShadow({ radius: 8, color: '#B3000000' })
@@ -2130,11 +2421,11 @@ struct Index {
             .margin({ top: 10 })
 
           Flex({ wrap: FlexWrap.Wrap }) {
-            HeroChip({ label: '推荐', value: this.result.targetName })
+            HeroChip({ label: this.tr('target_label'), value: this.result.targetName })
               .margin({ right: 6, bottom: 6 })
-            HeroChip({ label: '最高', value: Math.round(this.result.alt).toString() + '°' })
+            HeroChip({ label: this.tr('peak_label'), value: Math.round(this.result.alt).toString() + '°' })
               .margin({ right: 6, bottom: 6 })
-            HeroChip({ label: '光害', value: 'Bortle ' + this.result.bortle.toString() })
+            HeroChip({ label: this.tr('light_label'), value: 'Bortle ' + this.result.bortle.toString() })
               .margin({ right: 6, bottom: 6 })
           }
           .width('100%')
@@ -2165,7 +2456,8 @@ struct Index {
             ScoreGauge({
               score: this.vm.result.total,
               refScore: this.vm.mwScore,
-              gaugeSize: this.isMini ? 76 : (this.isCompact ? 92 : 108)
+              gaugeSize: this.isMini ? 76 : (this.isCompact ? 92 : 108),
+              mwLabel: this.tr('mw_short')
             })
               .margin({
                 left: this.isMini ? 10 : (this.isCompact ? 16 : 22),
@@ -2178,14 +2470,14 @@ struct Index {
           // 第 3 层：一眼看懂的观测窗口 + 自动换行信息标签（小窗下自动折行，绝不截断或撞到 i 按钮）
           Column({ space: this.isMini ? 7 : 10 }) {
             Row({ space: 6 }) {
-              Text('最佳窗口')
+              Text(this.tr('best_window'))
                 .fontSize(this.isMini ? 10 : 11)
                 .fontColor('#99FFFFFF')
                 .textShadow({ radius: 8, color: '#B3000000' })
               SmoothFadeText({
                 text: this.result.window !== null
                   ? this.result.window.text
-                  : (this.result.wet ? '今夜有雨，不宜出门' : '今晚暂无合适观测时段'),
+                  : (this.result.wet ? this.tr('no_window_rain') : this.tr('no_window_night')),
                 textSize: this.isMini ? 13 : 15,
                 textColor: this.result.window === null ? '#CCFFFFFF' : '#FFFFFF',
                 weight: FontWeight.Medium,
@@ -2197,7 +2489,7 @@ struct Index {
 
             if (this.result.window === null && this.vm.nextAvailableNight !== null) {
               Row({ space: 6 }) {
-                Text('最近可用')
+                Text(this.tr('nearest_avail'))
                   .fontSize(this.isMini ? 10 : 11)
                   .fontColor('#99FFFFFF')
                   .textShadow({ radius: 8, color: '#B3000000' })
@@ -2215,11 +2507,11 @@ struct Index {
             }
 
             Flex({ wrap: FlexWrap.Wrap }) {
-              HeroChip({ label: '推荐', value: this.result.targetName })
+              HeroChip({ label: this.tr('target_label'), value: this.result.targetName })
                 .margin({ right: 6, bottom: 6 })
-              HeroChip({ label: '主要影响', value: this.result.limit })
+              HeroChip({ label: this.tr('limit_label'), value: this.result.limit })
                 .margin({ right: 6, bottom: 6 })
-              HeroChip({ label: '光害', value: 'Bortle ' + this.result.bortle.toString() })
+              HeroChip({ label: this.tr('light_label'), value: 'Bortle ' + this.result.bortle.toString() })
                 .margin({ right: 6, bottom: 6 })
             }
             .width('100%')
@@ -2249,7 +2541,7 @@ struct Index {
 
       // 底部居中极轻提示：下滑/上推看未来七天
       Column({ space: 1 }) {
-        Text('未来七天')
+        Text(this.tr('week_title'))
           .fontSize(this.isMini ? 10 : 11)
           .fontColor('#B3FFFFFF')
           .textShadow({ radius: 8, color: '#B3000000' })
@@ -2315,7 +2607,7 @@ struct Index {
             if (this.vm.changeNight(delta)) {
               this.syncThemeBg(true);
             } else {
-              this.showHint(delta < 0 ? '已是今夜' : '仅支持查看未来 7 晚');
+              this.showHint(delta < 0 ? I18n.t('already_tonight') : I18n.t('only_7_nights'));
             }
           } catch (err) {
             const error = err as Error;
@@ -2331,7 +2623,7 @@ struct Index {
     Column({ space: 14 }) {
       Row() {
         Column() {
-          Text('未来七天')
+          Text(this.tr('week_title'))
             .fontSize(16)
             .fontColor('#FFFFFF')
             .fontWeight(FontWeight.Medium)
@@ -2345,7 +2637,7 @@ struct Index {
         Blank()
 
         if (this.vm.dayOffset !== 0) {
-          Text('回到今夜')
+          Text(this.tr('back_tonight'))
             .fontSize(12)
             .fontColor('#FFFFFF')
             .padding({ left: 12, right: 12, top: 6, bottom: 6 })
@@ -2450,7 +2742,7 @@ struct Index {
           Column({ space: 10 }) {
             Column({ space: 4 }) {
               Row({ space: 6 }) {
-                Text('最近暗夜')
+                Text(this.tr('nearest_dark'))
                   .fontSize(10)
                   .fontColor('#7BE082')
                   .padding({ left: 7, right: 7, top: 2, bottom: 2 })
@@ -2474,7 +2766,7 @@ struct Index {
             .width('100%')
 
             Row({ space: 8 }) {
-              Text('看路线')
+              Text(this.tr('view_route'))
                 .fontSize(11)
                 .fontColor('#FFFFFF')
                 .textAlign(TextAlign.Center)
@@ -2486,7 +2778,7 @@ struct Index {
                 .borderColor('#38FFFFFF')
                 .onClick(() => { this.openMapWithDarkSite(this.darkHint!); })
 
-              Text('导航')
+              Text(this.tr('navigate'))
                 .fontSize(11)
                 .fontColor('#0A0A0A')
                 .fontWeight(FontWeight.Medium)
@@ -2511,7 +2803,7 @@ struct Index {
           Row({ space: 10 }) {
             Column({ space: 4 }) {
               Row({ space: 6 }) {
-                Text('最近暗夜')
+                Text(this.tr('nearest_dark'))
                   .fontSize(10)
                   .fontColor('#7BE082')
                   .padding({ left: 7, right: 7, top: 2, bottom: 2 })
@@ -2532,7 +2824,7 @@ struct Index {
             .alignItems(HorizontalAlign.Start)
             .layoutWeight(1)
 
-            Text('看路线')
+            Text(this.tr('view_route'))
               .fontSize(11)
               .fontColor('#FFFFFF')
               .padding({ left: 12, right: 12, top: 7, bottom: 7 })
@@ -2542,7 +2834,7 @@ struct Index {
               .borderColor('#38FFFFFF')
               .onClick(() => { this.openMapWithDarkSite(this.darkHint!); })
 
-            Text('导航')
+            Text(this.tr('navigate'))
               .fontSize(11)
               .fontColor('#0A0A0A')
               .fontWeight(FontWeight.Medium)
@@ -2598,15 +2890,17 @@ struct Index {
         // 正中固定图钉（仅在选点模式下显示；路线预览模式下隐藏，改由真实地理锚定的终点图钉精准钉在路线终点）
         if (this.routeInfo.length === 0) {
           Column() {
-            // 图钉上方浮标：显示当前选中的地点名与实时 Bortle 等级
+            // 图钉上方浮标：显示当前选中的地点名与实时 Bortle 等级（防多语长地名裁剪）
             Text(this.pinDragging
-              ? '松手选中此处'
+              ? this.tr('release_to_pick')
               : (this.cityName2 + ' · B' + this.vm.city.bortle.toString()))
               .fontSize(11)
               .fontWeight(FontWeight.Medium)
               .fontColor('#FFFFFF')
               .maxLines(1)
-              .padding({ left: 10, right: 10, top: 4, bottom: 4 })
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .constraintSize({ maxWidth: '84%' })
+              .padding({ left: 10, right: 10, top: 5, bottom: 5 })
               .borderRadius(12)
               .backgroundColor('#B30D0D0D')
               .borderWidth(0.5)
@@ -2663,12 +2957,13 @@ struct Index {
                 .fontSize(this.isMini ? 13 : 14)
                 .fontColor('#B3FFFFFF')
               TextInput({
-                placeholder: this.isMini ? '搜索城市或暗夜地…' : '搜索全球城市、山头或暗夜地…',
+                placeholder: this.isMini ? this.tr('search_ph_compact') : this.tr('search_ph_full'),
                 text: this.searchText
               })
                 .layoutWeight(1)
-                .height(this.isMini ? 32 : 34)
+                .height(this.isMini ? 34 : 36)
                 .fontSize(this.isMini ? 11 : 12)
+                .placeholderFont({ size: this.isMini ? 11 : 12 })
                 .fontColor('#FFFFFF')
                 .placeholderColor('#8CFFFFFF')
                 .backgroundColor(Color.Transparent)
@@ -2694,16 +2989,16 @@ struct Index {
                   .color('#FFFFFF')
               }
             }
-            .layoutWeight(this.isCompact ? 1 : 0)
-            .width(this.isCompact ? undefined : '42%')
-            .constraintSize(this.isCompact ? { minWidth: 0 } : { minWidth: 180, maxWidth: 340 })
+            .layoutWeight((this.isCompact || this.viewportW < 640) ? 1 : 0)
+            .width((this.isCompact || this.viewportW < 640) ? undefined : '44%')
+            .constraintSize((this.isCompact || this.viewportW < 640) ? { minWidth: 0 } : { minWidth: 180, maxWidth: 340 })
             .padding({ left: this.isMini ? 10 : 12, right: this.isMini ? 8 : 10 })
             .borderRadius(18)
             .backgroundBlurStyle(BlurStyle.COMPONENT_THICK)
             .borderWidth(0.5)
             .borderColor('#40FFFFFF')
 
-            if (!this.isCompact && this.gridHint.length > 0) {
+            if (!this.isCompact && this.viewportW >= 640 && this.gridHint.length > 0) {
               Text(this.gridHint)
                 .fontSize(10)
                 .fontColor('#CCCCCC')
@@ -2713,9 +3008,11 @@ struct Index {
                 .borderWidth(0.5)
                 .borderColor('#26FFFFFF')
                 .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .flexShrink(1)
             }
 
-            if (!this.isCompact) {
+            if (!this.isCompact && this.viewportW >= 640) {
               Blank()
             }
 
@@ -2828,37 +3125,55 @@ struct Index {
                 }
 
                 ForEach(CITIES, (c: City, i: number) => {
-                  Text(c.name)
+                  Text(I18n.cityNameFor(this.curLang, c.name))
                     .fontSize(11)
+                    .maxLines(1)
                     .fontColor(this.vm.cityIndex === i ? '#0A0A0A' : '#E6E6E6')
                     .fontWeight(this.vm.cityIndex === i ? FontWeight.Medium : FontWeight.Regular)
-                    .padding({ left: 11, right: 11, top: 5, bottom: 5 })
+                    .padding({ left: 11, right: 11, top: 6, bottom: 6 })
                     .borderRadius(14)
                     .backgroundColor(this.vm.cityIndex === i ? '#E6FFFFFF' : '#73000000')
                     .borderWidth(0.5)
                     .borderColor(this.vm.cityIndex === i ? '#FFFFFF' : '#33FFFFFF')
                     .onClick(() => { this.selectManualCity(i); })
-                }, (c: City) => c.name)
+                }, (c: City) => c.name + '_' + this.curLang)
               }
             }
             .scrollable(ScrollDirection.Horizontal)
             .scrollBar(BarState.Off)
             .width('100%')
           }
-          if (this.isCompact && this.searchResults.length === 0) {
-            // 小窗/窄屏精简单行色标，放在顶部城市条下方，彻底避开底部操作栏与地图控件
-            Row({ space: 8 }) {
-              this.CompactLegendDot('#4CAF50', '80+')
-              this.CompactLegendDot('#A8C256', '60')
-              this.CompactLegendDot('#D9B62B', '40')
-              this.CompactLegendDot('#E8892B', '20')
-              this.CompactLegendDot('#D8432E', '<20')
+          if ((this.isCompact || this.viewportW < 580) && this.searchResults.length === 0) {
+            // 小窗/竖屏精简单行色标 + 状态标签，彻底避开底部操作栏与地图控件，绝不裁剪多语言文字
+            Row({ space: 6 }) {
+              Row({ space: 8 }) {
+                this.CompactLegendDot('#4CAF50', '80+')
+                this.CompactLegendDot('#A8C256', '60')
+                this.CompactLegendDot('#D9B62B', '40')
+                this.CompactLegendDot('#E8892B', '20')
+                this.CompactLegendDot('#D8432E', '<20')
+              }
+              .padding({ left: 8, right: 8, top: 4, bottom: 4 })
+              .borderRadius(10)
+              .backgroundColor('#800D0D0D')
+              .borderWidth(0.5)
+              .borderColor('#26FFFFFF')
+
+              if (!this.isMini && this.gridHint.length > 0) {
+                Text(this.gridHint)
+                  .fontSize(9.5)
+                  .fontColor('#CCCCCC')
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  .flexShrink(1)
+                  .padding({ left: 8, right: 8, top: 4, bottom: 4 })
+                  .borderRadius(10)
+                  .backgroundColor('#800D0D0D')
+                  .borderWidth(0.5)
+                  .borderColor('#26FFFFFF')
+              }
             }
-            .padding({ left: 8, right: 8, top: 3, bottom: 3 })
-            .borderRadius(10)
-            .backgroundColor('#800D0D0D')
-            .borderWidth(0.5)
-            .borderColor('#26FFFFFF')
+            .width('100%')
             .hitTestBehavior(HitTestMode.None)
           }
         }
@@ -2867,15 +3182,15 @@ struct Index {
         .padding({ left: this.isMini ? 10 : 14, right: this.isMini ? 10 : 14, top: this.isMini ? 10 : 14 })
         .position({ top: 0, left: 0 })
 
-        // 左下：磨砂图例（仅宽屏展示，窄屏已合并到顶部极简单行色标）
-        if (!this.isCompact) {
+        // 左下：磨砂图例（仅宽屏展示，中窄屏已合并到顶部极简单行色标，避免与底部按钮互相遮挡或裁剪）
+        if (!this.isCompact && this.viewportW >= 580) {
           Column({ space: 5 }) {
-            Text('观星指数').fontSize(10).fontColor('#B3B3B3')
-            this.LegendRow('#4CAF50', '80+  极佳')
-            this.LegendRow('#A8C256', '60–80  好')
-            this.LegendRow('#D9B62B', '40–60  一般')
-            this.LegendRow('#E8892B', '20–40  差')
-            this.LegendRow('#D8432E', '<20  很差')
+            Text(this.tr('legend_title')).fontSize(10).fontColor('#B3B3B3').maxLines(1)
+            LegendRow({ color: '#4CAF50', label: this.tr('legend_80') })
+            LegendRow({ color: '#A8C256', label: this.tr('legend_60') })
+            LegendRow({ color: '#D9B62B', label: this.tr('legend_40') })
+            LegendRow({ color: '#E8892B', label: this.tr('legend_20') })
+            LegendRow({ color: '#D8432E', label: this.tr('legend_0') })
           }
           .alignItems(HorizontalAlign.Start)
           .padding(10)
@@ -2918,15 +3233,16 @@ struct Index {
               Text(this.isCurrentFavorited() ? '★' : '☆')
                 .fontSize(this.isMini ? 11 : 12)
                 .fontColor(this.isCurrentFavorited() ? '#F5C869' : '#FFFFFF')
-              Text(this.isCurrentFavorited() ? '已收藏' : '收藏')
+              Text(this.isCurrentFavorited() ? this.tr('fav_btn_on') : this.tr('fav_btn_off'))
                 .fontSize(this.isMini ? 10 : 11)
+                .maxLines(1)
                 .fontColor(this.isCurrentFavorited() ? '#F5C869' : '#FFFFFF')
             }
             .padding({
               left: this.isMini ? 9 : 12,
               right: this.isMini ? 9 : 12,
-              top: this.isMini ? 6 : 7,
-              bottom: this.isMini ? 6 : 7
+              top: 7,
+              bottom: 7
             })
             .borderRadius(16)
             .backgroundColor(this.isCurrentFavorited() ? '#40F5C869' : '#26FFFFFF')
@@ -2941,15 +3257,18 @@ struct Index {
                   .height(11)
                   .color('#7DD3FC')
               }
-              Text(this.routePlanning ? '规划中' : (this.routeInfo.length > 0 ? '退出路线' : '路线'))
+              Text(this.routePlanning
+                ? this.tr('route_planning')
+                : (this.routeInfo.length > 0 ? this.tr('route_exit') : this.tr('route_btn')))
                 .fontSize(this.isMini ? 10 : 11)
+                .maxLines(1)
                 .fontColor('#FFFFFF')
             }
             .padding({
               left: this.isMini ? 9 : 12,
               right: this.isMini ? 9 : 12,
-              top: this.isMini ? 6 : 7,
-              bottom: this.isMini ? 6 : 7
+              top: 7,
+              bottom: 7
             })
             .borderRadius(16)
             .backgroundColor(this.routeInfo.length > 0 ? '#4038BDF8' : '#26FFFFFF')
@@ -2964,15 +3283,16 @@ struct Index {
             })
 
             // 拉起外部导航软件
-            Text('导航')
+            Text(this.tr('navigate'))
               .fontSize(this.isMini ? 10 : 11)
+              .maxLines(1)
               .fontColor('#0A0A0A')
               .fontWeight(FontWeight.Medium)
               .padding({
                 left: this.isMini ? 11 : 14,
                 right: this.isMini ? 11 : 14,
-                top: this.isMini ? 6 : 7,
-                bottom: this.isMini ? 6 : 7
+                top: 7,
+                bottom: 7
               })
               .borderRadius(16)
               .backgroundColor('#F2FFFFFF')
@@ -2993,7 +3313,7 @@ struct Index {
         .hitTestBehavior(HitTestMode.None)
 
         // 右下：花瓣地图审图号（避让地图自带右下定位按钮与左下 Logo）
-        Text(this.isMini ? 'GS(2024)1955' : '花瓣地图 · 审图号 GS(2024)1955')
+        Text(this.isMini ? 'GS(2024)1955' : this.tr('map_credit'))
           .fontSize(this.isMini ? 8 : 9)
           .fontColor('#B3FFFFFF')
           .padding({ left: 7, right: 7, top: 3, bottom: 3 })
@@ -3046,11 +3366,11 @@ struct Index {
       Column({ space: 10 }) {
         Row() {
           Column({ space: 2 }) {
-            Text('选择导航软件')
+            Text(this.tr('navi_title'))
               .fontSize(15)
               .fontColor('#FFFFFF')
               .fontWeight(FontWeight.Medium)
-            Text('前往 · ' + this.naviDestName)
+            Text(this.trf('navi_to', this.naviDestName))
               .fontSize(11)
               .fontColor('#A6A6A6')
               .maxLines(1)
@@ -3141,14 +3461,14 @@ struct Index {
             .fontSize(12)
             .fontColor('#999999')
           Blank()
-          Text(this.vm.isAstroOnly ? '仅离线天文'
+          Text(this.vm.isAstroOnly ? this.tr('astro_only_short')
             : (this.result.window === null
-              ? (this.result.wet ? '有雨 · 无窗口' : '无窗口')
+              ? (this.result.wet ? this.tr('rain_no_window') : this.tr('no_window_short'))
               : this.result.window.text))
             .fontSize(13)
             .fontColor('#FFFFFF')
           if (!this.vm.isAstroOnly && this.result.window !== null) {
-            Text('加提醒')
+            Text(this.tr('add_reminder'))
               .fontSize(10)
               .fontColor('#E6FFFFFF')
               .padding({ left: 8, right: 8, top: 3, bottom: 3 })
@@ -3168,7 +3488,8 @@ struct Index {
           NightCloudChart({
             hourly: this.vm.currentHourly,
             winStart: this.result.window !== null ? this.result.window.start : -1,
-            winEnd: this.result.window !== null ? this.result.window.end : -1
+            winEnd: this.result.window !== null ? this.result.window.end : -1,
+            langEpoch: this.langEpoch
           })
         }
 
@@ -3206,10 +3527,10 @@ struct Index {
         // 综合分
         Row() {
           Column() {
-            Text('综合分')
+            Text(this.tr('total_score'))
               .fontSize(16)
               .fontColor('#FFFFFF')
-            Text('天气分 × 天空分 ÷ 100')
+            Text(this.tr('total_formula'))
               .fontSize(11)
               .fontColor('#999999')
               .margin({ top: 4 })
@@ -3230,14 +3551,17 @@ struct Index {
         // 天气分
         Row() {
           Column() {
-            Text(this.vm.isAstroOnly ? '天气分  --' : ('天气分 ' + this.result.weather.toString()))
+            Text(this.vm.isAstroOnly ? this.tr('weather_score_none') : this.trf('weather_score', this.result.weather.toString()))
               .fontSize(16)
               .fontColor('#FFFFFF')
             Text(this.vm.isAstroOnly
-              ? '气象预报暂不可用，不生成估算分'
-              : ('云 ' + this.result.cloud.toString() + ' · 通透 ' + this.result.transp.toString()
-                + ' · 视宁 ' + this.result.seeing.toString() + ' · 露点 ' + this.result.dew.toString()
-                + ' · 风 ' + this.result.wind.toString()))
+              ? this.tr('weather_unavail_note')
+              : this.tr('weather_parts')
+                .replace('{0}', this.result.cloud.toString())
+                .replace('{1}', this.result.transp.toString())
+                .replace('{2}', this.result.seeing.toString())
+                .replace('{3}', this.result.dew.toString())
+                .replace('{4}', this.result.wind.toString()))
               .fontSize(11)
               .fontColor('#999999')
               .margin({ top: 4 })
@@ -3260,11 +3584,63 @@ struct Index {
         .padding({ top: 14, bottom: 14 })
 
         if (this.result.wet) {
-          Text('今夜有中雨以上降水，综合与银河分数均已置零')
+          Text(this.tr('rain_zero_note'))
             .fontSize(12)
             .fontColor('#FF6B6B')
             .width('100%')
             .padding({ top: 2, bottom: 12 })
+        }
+
+        // 今晚天空实况校准（4 档极简一键录入，满 3 晚自动学习当地云量偏差；开启匿名统计时同步脱敏上报）
+        if (!this.vm.isAstroOnly && this.vm.dayOffset === 0) {
+          Column({ space: 8 }) {
+            Row() {
+              Text(this.tr('fb_title'))
+                .fontSize(12)
+                .fontColor('#CCCCCC')
+              Blank()
+              if (this.fbCount > 0) {
+                Text(this.tr('fb_reset'))
+                  .fontSize(11)
+                  .fontColor('#8C8C8C')
+                  .padding({ left: 8, top: 2, bottom: 2 })
+                  .onClick(() => { this.resetFeedbackCalibration(); })
+              }
+            }
+            .width('100%')
+
+            Row({ space: 6 }) {
+              ForEach([0, 1, 2, 3], (val: number) => {
+                Text(this.tr('fb_opt_' + val.toString()))
+                  .fontSize(11)
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  .textAlign(TextAlign.Center)
+                  .layoutWeight(1)
+                  .fontColor(this.fbTodayVal === val ? '#0A0A0A' : '#E6E6E6')
+                  .fontWeight(this.fbTodayVal === val ? FontWeight.Medium : FontWeight.Regular)
+                  .padding({ top: 7, bottom: 7, left: 4, right: 4 })
+                  .borderRadius(12)
+                  .backgroundColor(this.fbTodayVal === val ? '#F2FFFFFF' : '#18FFFFFF')
+                  .borderWidth(0.5)
+                  .borderColor(this.fbTodayVal === val ? '#FFFFFF' : '#2BFFFFFF')
+                  .onClick(() => { this.recordTonightFeedback(val); })
+              }, (val: number) => val.toString() + '_' + this.curLang + '_' + this.fbTodayVal.toString())
+            }
+            .width('100%')
+
+            Text(this.fbCount >= 3
+              ? this.trf('fb_active', this.fbCount.toString(),
+                (this.fbBias > 0 ? '+' : '') + this.fbBias.toString())
+              : (this.fbCount > 0
+                ? this.trf('fb_progress', this.fbCount.toString())
+                : this.tr('fb_prompt')))
+              .fontSize(10.5)
+              .fontColor(this.fbCount >= 3 ? '#7BE082' : '#8C8C8C')
+          }
+          .alignItems(HorizontalAlign.Start)
+          .width('100%')
+          .padding({ top: 2, bottom: 14 })
         }
 
         Divider().color('#33FFFFFF')
@@ -3272,18 +3648,19 @@ struct Index {
         // 银河指数
         Row() {
           Column() {
-            Text(this.vm.isAstroOnly ? '银河指数  --' : ('银河指数 ' + this.vm.mwScore.toString()))
+            Text(this.vm.isAstroOnly ? this.tr('mw_score_none') : this.trf('mw_score', this.vm.mwScore.toString()))
               .fontSize(16)
               .fontColor('#FFFFFF')
             Text(this.vm.isAstroOnly
-              ? '需结合实时云量与降水计算'
-              : ('高度 ' + Math.round(this.vm.mwParts.alt).toString() + '° ×'
-                + ' 月光 ' + this.vm.mwParts.moonPart.toFixed(2) + ' ×'
-                + ' 光害 ' + this.vm.mwParts.bortlePart.toFixed(2) + ' ×'
-                + ' 通透 ' + this.vm.mwParts.transpPart.toFixed(2) + ' ×'
-                + ' 云 ' + this.vm.mwParts.cloudPart.toFixed(2)
+              ? this.tr('mw_unavail_note')
+              : (this.tr('mw_parts')
+                .replace('{0}', Math.round(this.vm.mwParts.alt).toString() + '°')
+                .replace('{1}', this.vm.mwParts.moonPart.toFixed(2))
+                .replace('{2}', this.vm.mwParts.bortlePart.toFixed(2))
+                .replace('{3}', this.vm.mwParts.transpPart.toFixed(2))
+                .replace('{4}', this.vm.mwParts.cloudPart.toFixed(2))
                 + (this.vm.mwParts.precipPart < 1
-                  ? (' × 降水 ' + this.vm.mwParts.precipPart.toFixed(2))
+                  ? this.trf('mw_precip_mul', this.vm.mwParts.precipPart.toFixed(2))
                   : '')))
               .fontSize(11)
               .fontColor('#999999')
@@ -3299,10 +3676,10 @@ struct Index {
         // 天空分
         Row() {
           Column() {
-            Text('天空分 ' + this.result.sky.toString())
+            Text(this.trf('sky_score', this.result.sky.toString()))
               .fontSize(16)
               .fontColor('#FFFFFF')
-            Text('Bortle ' + this.result.bortle.toString() + ' · 有效极限星等 ' + this.vm.limitMagText)
+            Text('Bortle ' + this.result.bortle.toString() + this.trf('limit_mag_part', this.vm.limitMagText))
               .fontSize(11)
               .fontColor('#999999')
               .margin({ top: 4 })
@@ -3312,7 +3689,7 @@ struct Index {
           Text(this.locSource.length > 0
             ? this.cityName2 + ' · ' + (this.locAccuracy > 0
                 ? '±' + Math.round(this.locAccuracy).toString() + ' m'
-                : '城市级')
+                : this.tr('loc_city'))
             : this.cityName2)
             .fontSize(12)
             .fontColor('#999999')
@@ -3329,8 +3706,8 @@ struct Index {
             Text(this.vm.moonPhaseLabel)
               .fontSize(16)
               .fontColor('#FFFFFF')
-            Text('月龄 ' + this.result.moonAge.toFixed(1) + ' 天 · 照亮 '
-              + Math.round(this.result.moonIllum * 100).toString() + '%')
+            Text(this.trf('moon_detail_line', this.result.moonAge.toFixed(1),
+              Math.round(this.result.moonIllum * 100).toString()))
               .fontSize(11)
               .fontColor('#999999')
               .margin({ top: 4 })
@@ -3344,8 +3721,8 @@ struct Index {
           .alignItems(HorizontalAlign.Start)
           Blank()
           Text(this.result.moonAltDeg > 0
-            ? '高度 ' + Math.round(this.result.moonAltDeg).toString() + '°'
-            : '已落下')
+            ? this.trf('alt_deg', Math.round(this.result.moonAltDeg).toString())
+            : this.tr('below_horizon'))
             .fontSize(12)
             .fontColor('#999999')
         }
@@ -3361,14 +3738,14 @@ struct Index {
             Text(this.result.targetName)
               .fontSize(16)
               .fontColor('#FFFFFF')
-            Text('目标高度角 ' + Math.round(this.result.alt).toString() + '°')
+            Text(this.trf('target_alt_line', Math.round(this.result.alt).toString()))
               .fontSize(11)
               .fontColor('#999999')
               .margin({ top: 4 })
           }
           .alignItems(HorizontalAlign.Start)
           Blank()
-          Text('主要影响 · ' + this.result.limit)
+          Text(this.trf('main_limit_line', this.result.limit))
             .fontSize(12)
             .fontColor('#FFFFFF')
         }
@@ -3380,22 +3757,23 @@ struct Index {
         // 数据来源与新鲜度
         Row() {
           Column() {
-            Text('数据来源')
+            Text(this.tr('data_source'))
               .fontSize(14)
               .fontColor('#CCCCCC')
             Text(this.vm.degradedNote.length > 0
               ? this.vm.degradedNote
               : (this.vm.weatherOk
-                ? (this.vm.weatherSource + (this.vm.weatherStale ? ' · 缓存' : '')
+                ? ((this.vm.weatherSource === '今夜星服务端' ? this.tr('source_server') : this.vm.weatherSource)
+                  + (this.vm.weatherStale ? this.tr('cached_tag') : '')
                   + ' · ' + this.updatedClock())
-                : '暂无气象预报 · 纯离线天文'))
+                : this.tr('no_wx_offline')))
               .fontSize(11)
               .fontColor(this.vm.weatherOk && this.vm.degradedNote.length === 0 ? '#999999' : '#E6C07B')
               .margin({ top: 4 })
           }
           .alignItems(HorizontalAlign.Start)
           Blank()
-          Text('刷新')
+          Text(this.tr('refresh_btn'))
             .fontSize(12)
             .fontColor('#FFFFFF')
             .padding({ left: 10, right: 10, top: 5, bottom: 5 })
@@ -3413,11 +3791,11 @@ struct Index {
         Divider().color('#4DFFFFFF')
 
         Row() {
-          Text('收藏地点')
+          Text(this.tr('favorites_title'))
             .fontSize(11)
             .fontColor('#808080')
           Blank()
-          Text(this.isCurrentFavorited() ? '★ 当前已收藏' : '☆ 收藏当前位置')
+          Text(this.isCurrentFavorited() ? this.tr('fav_saved_btn') : this.tr('fav_add_btn'))
             .fontSize(11)
             .fontColor(this.isCurrentFavorited() ? '#F5C869' : '#CCCCCC')
             .padding({ left: 10, right: 10, top: 4, bottom: 4 })
@@ -3429,7 +3807,7 @@ struct Index {
         .padding({ top: 16, bottom: 8 })
 
         if (this.favorites.length === 0) {
-          Text('暂无收藏地点 · 可点击右上角或地图底部「收藏」保存常用观星点')
+          Text(this.tr('fav_empty'))
             .fontSize(12)
             .fontColor('#737373')
             .width('100%')
@@ -3457,7 +3835,7 @@ struct Index {
                   this.pickFavorite(fp);
                 })
 
-                Text('导航')
+                Text(this.tr('navigate'))
                   .fontSize(11)
                   .fontColor('#CCCCCC')
                   .padding({ left: 9, right: 9, top: 4, bottom: 4 })
@@ -3487,23 +3865,67 @@ struct Index {
         // —— 以下收纳原「我的」常用功能与关于 ——
         Divider().color('#4DFFFFFF')
 
-        Text('应用与设置')
+        Text(this.tr('settings_title'))
           .fontSize(11)
           .fontColor('#808080')
           .width('100%')
           .padding({ top: 16, bottom: 6 })
 
-        this.SheetActionRow('地点与暗夜地图', this.cityName2, () => {
-          this.openMap();
+        SheetActionRow({
+          title: this.tr('map_entry'),
+          value: this.cityName2,
+          onTap: () => { this.openMap(); }
         })
-        this.SheetActionRow('帮助改进观星指数', this.shareStats ? '匿名统计 · 开' : '匿名统计 · 关', () => {
-          this.shareStats = !this.shareStats;
-          this.toggleShare(this.shareStats);
+        SheetActionRow({
+          title: this.tr('lang_setting'),
+          value: I18n.prefLabelFor(this.curLang, this.curLangPref),
+          onTap: () => {
+            this.getUIContext().animateTo({ duration: 200, curve: Curve.EaseOut }, () => {
+              this.showLangPicker = !this.showLangPicker;
+            });
+          }
         })
-        this.SheetActionRow('版本与开源协议', '今夜星 v1.0.0 · GPL-3.0', () => {})
-        this.SheetActionRow('影像与光污染数据', 'ESA/Hubble · ESO · NASA VIIRS', () => {})
-        this.SheetActionRow('App 备案号', '新ICP备2026008516号-3A', () => {
-          this.openBeianLink();
+        if (this.showLangPicker) {
+          Flex({ wrap: FlexWrap.Wrap }) {
+            ForEach(SUPPORTED_LANGS, (opt: LangOption) => {
+              Text(opt.code === 'auto' ? I18n.tFor(this.curLang, 'lang_auto') : opt.nativeName)
+                .fontSize(12)
+                .fontColor(this.curLangPref === opt.code ? '#0A0A0A' : '#E6E6E6')
+                .fontWeight(this.curLangPref === opt.code ? FontWeight.Medium : FontWeight.Regular)
+                .padding({ left: 11, right: 11, top: 6, bottom: 6 })
+                .margin({ right: 8, bottom: 8 })
+                .borderRadius(14)
+                .backgroundColor(this.curLangPref === opt.code ? '#F2FFFFFF' : '#1AFFFFFF')
+                .borderWidth(0.5)
+                .borderColor(this.curLangPref === opt.code ? '#FFFFFF' : '#2EFFFFFF')
+                .onClick(() => { this.switchLanguage(opt.code); })
+            }, (opt: LangOption) => opt.code + '_' + this.curLang + '_' + this.curLangPref)
+          }
+          .width('100%')
+          .padding({ top: 4, bottom: 8 })
+        }
+        SheetActionRow({
+          title: this.tr('feedback_title'),
+          value: this.shareStats ? this.tr('feedback_on') : this.tr('feedback_off'),
+          onTap: () => {
+            this.shareStats = !this.shareStats;
+            this.toggleShare(this.shareStats);
+          }
+        })
+        SheetActionRow({
+          title: this.tr('version_title'),
+          value: this.tr('version_val'),
+          onTap: () => {}
+        })
+        SheetActionRow({
+          title: this.tr('credits_title'),
+          value: 'ESA/Hubble · ESO · NASA VIIRS',
+          onTap: () => {}
+        })
+        SheetActionRow({
+          title: this.tr('beian_title'),
+          value: '新ICP备2026008516号-3A',
+          onTap: () => { this.openBeianLink(); }
         })
       }
       .width('100%')
@@ -3520,26 +3942,6 @@ struct Index {
   }
 
   @Builder
-  SheetActionRow(title: string, value: string, action: () => void) {
-    Row() {
-      Text(title)
-        .fontSize(14)
-        .fontColor('#FFFFFF')
-      Blank()
-      Text(value)
-        .fontSize(12)
-        .fontColor('#999999')
-      Text('›')
-        .fontSize(13)
-        .fontColor('#666666')
-        .margin({ left: 6 })
-    }
-    .width('100%')
-    .padding({ top: 13, bottom: 13 })
-    .onClick(action)
-  }
-
-  @Builder
   CompactLegendDot(color: string, label: string) {
     Row({ space: 3 }) {
       Column()
@@ -3547,19 +3949,7 @@ struct Index {
         .height(6)
         .borderRadius(3)
         .backgroundColor(color)
-      Text(label).fontSize(9).fontColor('#CCCCCC')
-    }
-  }
-
-  @Builder
-  LegendRow(color: string, label: string) {
-    Row({ space: 6 }) {
-      Column()
-        .width(9)
-        .height(9)
-        .borderRadius(5)
-        .backgroundColor(color)
-      Text(label).fontSize(10).fontColor('#CCCCCC')
+      Text(label).fontSize(9).fontColor('#CCCCCC').maxLines(1)
     }
   }
 
@@ -3579,4 +3969,57 @@ struct Index {
     ['#1A000000', 0.20],
     ['#00000000', 0.38]
   ];
+}
+
+/** 响应式设置行（替代值传递 @Builder，确保 bindSheet 内切换语言立即同步刷新） */
+@ComponentV2
+struct SheetActionRow {
+  @Param title: string = '';
+  @Param value: string = '';
+  @Event onTap: () => void = () => {};
+
+  build() {
+    Row({ space: 8 }) {
+      Text(this.title)
+        .fontSize(14)
+        .fontColor('#FFFFFF')
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+        .flexShrink(1)
+      Blank()
+      Text(this.value)
+        .fontSize(12)
+        .fontColor('#999999')
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+        .constraintSize({ maxWidth: '52%' })
+      Text('›')
+        .fontSize(13)
+        .fontColor('#666666')
+    }
+    .width('100%')
+    .padding({ top: 13, bottom: 13 })
+    .onClick(() => { this.onTap(); })
+  }
+}
+
+/** 响应式地图图例行（替代值传递 @Builder，确保多语言切换与文字不裁剪） */
+@ComponentV2
+struct LegendRow {
+  @Param color: string = '#4CAF50';
+  @Param label: string = '';
+
+  build() {
+    Row({ space: 6 }) {
+      Column()
+        .width(9)
+        .height(9)
+        .borderRadius(5)
+        .backgroundColor(this.color)
+      Text(this.label)
+        .fontSize(10)
+        .fontColor('#CCCCCC')
+        .maxLines(1)
+    }
+  }
 }

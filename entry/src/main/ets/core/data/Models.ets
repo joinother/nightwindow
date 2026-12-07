@@ -100,6 +100,7 @@ export class ScoreResult {
   @Trace wet: boolean = false;  // 窗口内是否有中雨以上降水
   @Trace alt: number = 0;
   @Trace targetName: string = '';
+  @Trace rawTargetName: string = '';
   @Trace window: Window | null = null;
   @Trace moonAge: number = 0;      // 月龄（天）
   @Trace moonIllum: number = 0;    // 照亮比例 0-1

@@ -1,0 +1,56 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "오늘밤 별 메인 모듈"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "별보기 관측 지수"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "오늘밤 별"
+    },
+    {
+      "name": "loc_reason",
+      "value": "현재 위치의 기상 예보 조회와 천체 고도 계산에 사용됩니다. 언제든 끄고 도시를 직접 선택할 수 있습니다."
+    },
+    {
+      "name": "loc_reason_precise",
+      "value": "주변 광공해 등급(Bortle)과 가장 가까운 어두운 하늘까지의 거리를 계산하는 데 사용됩니다."
+    },
+    {
+      "name": "cal_read_reason",
+      "value": "중복 등록을 방지하기 위해 동일한 관측 일정이 이미 있는지 확인하는 데 사용됩니다."
+    },
+    {
+      "name": "cal_write_reason",
+      "value": "알림 추가를 누르면 30분 전 알림과 함께 관측 시간을 시스템 캘린더에 등록합니다."
+    },
+    {
+      "name": "EntryFormAbility_label",
+      "value": "오늘밤 별 위젯"
+    },
+    {
+      "name": "EntryFormAbility_desc",
+      "value": "오늘밤 별보기 지수, 최적 시간, 일몰·천문박명 정보를 보여주는 홈 위젯"
+    },
+    {
+      "name": "widget_2x2_name",
+      "value": "오늘밤 별 · 미니"
+    },
+    {
+      "name": "widget_2x2_desc",
+      "value": "별보기 지수, 은하수, 운량, 최적 관측 시간을 한눈에 확인"
+    },
+    {
+      "name": "widget_2x4_name",
+      "value": "오늘밤 별 · 와이드"
+    },
+    {
+      "name": "widget_2x4_desc",
+      "value": "별보기 지수, 최적 시간, 일출/일몰, 천문박명 및 달 위상 표시"
+    }
+  ]
+}

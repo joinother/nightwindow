@@ -1,0 +1,56 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "今夜星主模組"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "觀星指數"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "今夜星"
+    },
+    {
+      "name": "loc_reason",
+      "value": "用於查詢您所在位置的天氣並計算天體高度，可隨時關閉並改為手動選擇城市"
+    },
+    {
+      "name": "loc_reason_precise",
+      "value": "用於判斷您附近的光害等級與到最近暗夜地點的實際距離，提升觀星指數準確度"
+    },
+    {
+      "name": "cal_read_reason",
+      "value": "用於檢查是否已存在相同的觀星窗口日程，避免重複建立提醒"
+    },
+    {
+      "name": "cal_write_reason",
+      "value": "用於在您主動點擊「加提醒」時，將觀星窗口寫入系統日曆並提前 30 分鐘提醒"
+    },
+    {
+      "name": "EntryFormAbility_label",
+      "value": "今夜星卡片"
+    },
+    {
+      "name": "EntryFormAbility_desc",
+      "value": "顯示今夜觀星指數、最佳窗口與日月節律的桌面服務卡片"
+    },
+    {
+      "name": "widget_2x2_name",
+      "value": "今夜觀星 · 極簡卡"
+    },
+    {
+      "name": "widget_2x2_desc",
+      "value": "一瞥今夜觀星指數、銀河可見度、雲量與最佳觀測窗口"
+    },
+    {
+      "name": "widget_2x4_name",
+      "value": "今夜觀星 · 寬幅卡"
+    },
+    {
+      "name": "widget_2x4_desc",
+      "value": "顯示今夜觀星指數、最佳窗口、日落天文夜與月相推薦"
+    }
+  ]
+}

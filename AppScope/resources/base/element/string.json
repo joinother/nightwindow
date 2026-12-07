@@ -1,5 +1,8 @@
 {
   "string": [
-    { "name": "app_name", "value": "今夜星" }
+    {
+      "name": "app_name",
+      "value": "Night Window"
+    }
   ]
 }
