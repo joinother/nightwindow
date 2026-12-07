@@ -1,5 +1,6 @@
 import { preferences } from '@kit.ArkData';
 import { common } from '@kit.AbilityKit';
+import { connection } from '@kit.NetworkKit';
 import { DayData, HourlyWeather } from '../data/Models';
 import { WeatherBundle, WeatherSourceKind } from './WeatherTypes';
 import { ApiSource } from './ApiSource';
@@ -244,6 +245,16 @@ export class WeatherRepo {
     return b;
   }
 
+  /** 快速检查设备当前是否有可用默认网络（需 GET_NETWORK_INFO；异常时默认返回 true 避免误拦） */
+  static isOnline(): boolean {
+    try {
+      const handle: connection.NetHandle = connection.getDefaultNetSync();
+      return handle.netId !== 0;
+    } catch (e) {
+      return true;
+    }
+  }
+
   /** 主入口：拿今夜的天气，失败按 L2（≤24h 本地缓存）→ L3（纯离线天文，绝不造假分）降级 */
   static async load(ctx: common.Context, lat: number, lon: number,
     forceRefresh: boolean = false, withAir: boolean = true): Promise<WeatherBundle> {
@@ -252,6 +263,21 @@ export class WeatherRepo {
     if (!forceRefresh) {
       const cached: WeatherBundle | null = await WeatherRepo.readCache(ctx, k);
       if (cached !== null && !cached.stale) return cached;
+    }
+
+    // 无网时直接跳过 HTTP 超时，秒切 L2 本地缓存或 L3 离线天文
+    if (!WeatherRepo.isOnline()) {
+      const offlineCache: WeatherBundle | null = await WeatherRepo.readCache(ctx, k);
+      if (offlineCache !== null && Date.now() - offlineCache.updatedAt <= WeatherRepo.STALE_MAX) {
+        offlineCache.stale = true;
+        offlineCache.degraded = 'offline';
+        return offlineCache;
+      }
+      const noneOff: WeatherBundle = new WeatherBundle();
+      noneOff.ok = false;
+      noneOff.degraded = 'offline';
+      noneOff.source = WeatherSourceKind.NONE;
+      return noneOff;
     }
 
     // L0 今夜星服务端（Key 只在服务端；限额触发时自动返回 24h 陈旧缓存并带 stale/degraded）

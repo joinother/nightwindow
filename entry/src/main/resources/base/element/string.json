@@ -4,6 +4,14 @@
     { "name": "EntryAbility_desc", "value": "观星指数" },
     { "name": "EntryAbility_label", "value": "今夜星" },
     { "name": "loc_reason", "value": "用于查询你所在位置的天气并计算天体高度，可随时关闭并改为手动选择城市" },
-    { "name": "loc_reason_precise", "value": "用于判断你附近的光污染等级与到最近暗夜地点的实际距离，提高观星指数准确度" }
+    { "name": "loc_reason_precise", "value": "用于判断你附近的光污染等级与到最近暗夜地点的实际距离，提高观星指数准确度" },
+    { "name": "cal_read_reason", "value": "用于检查是否已存在相同的观星窗口日程，避免重复创建提醒" },
+    { "name": "cal_write_reason", "value": "用于在你主动点击「加提醒」时，将观星窗口写入系统日历并提前 30 分钟提醒" },
+    { "name": "EntryFormAbility_label", "value": "今夜星卡片" },
+    { "name": "EntryFormAbility_desc", "value": "展示今夜观星指数、最佳窗口与日月节律的桌面服务卡片" },
+    { "name": "widget_2x2_name", "value": "今夜观星 · 极简卡" },
+    { "name": "widget_2x2_desc", "value": "一瞥今夜观星指数、银河可见度与最佳观测窗口" },
+    { "name": "widget_2x4_name", "value": "今夜观星 · 宽幅卡" },
+    { "name": "widget_2x4_desc", "value": "展示今夜观星指数、最佳窗口、日落天文夜与月相推荐" }
   ]
 }

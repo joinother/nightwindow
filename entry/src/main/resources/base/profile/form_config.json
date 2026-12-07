@@ -1,0 +1,44 @@
+{
+  "forms": [
+    {
+      "name": "nightwindow_2x2",
+      "displayName": "$string:widget_2x2_name",
+      "description": "$string:widget_2x2_desc",
+      "src": "./ets/widget/pages/WidgetCard2x2.ets",
+      "uiSyntax": "arkts",
+      "renderingMode": "fullColor",
+      "isDynamic": true,
+      "isDefault": true,
+      "updateEnabled": true,
+      "updateDuration": 4,
+      "scheduledUpdateTime": "18:00",
+      "defaultDimension": "2*2",
+      "supportDimensions": [
+        "2*2"
+      ],
+      "resizable": true,
+      "groupId": "1",
+      "metadata": []
+    },
+    {
+      "name": "nightwindow_2x4",
+      "displayName": "$string:widget_2x4_name",
+      "description": "$string:widget_2x4_desc",
+      "src": "./ets/widget/pages/WidgetCard2x4.ets",
+      "uiSyntax": "arkts",
+      "renderingMode": "fullColor",
+      "isDynamic": true,
+      "isDefault": false,
+      "updateEnabled": true,
+      "updateDuration": 4,
+      "scheduledUpdateTime": "18:00",
+      "defaultDimension": "2*4",
+      "supportDimensions": [
+        "2*4"
+      ],
+      "resizable": true,
+      "groupId": "1",
+      "metadata": []
+    }
+  ]
+}

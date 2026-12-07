@@ -3,6 +3,8 @@ import { ScoreResult, City, DayData } from '../core/data/Models';
 import { DarkHint, resolveDarkHintName } from '../core/data/DarkSites';
 import { FeedbackStore } from '../common/FeedbackStore';
 import { FavoritePlace, FavoriteStore } from '../common/FavoriteStore';
+import { WindowReminder, ReminderOutcome } from '../common/WindowReminder';
+import { WidgetSnapshot, WidgetStore } from '../common/WidgetStore';
 import { setCloudBias } from '../core/score/Score';
 import { FeedbackUploader } from '../common/FeedbackUploader';
 import { WeatherRepo } from '../core/weather/WeatherRepo';
@@ -300,6 +302,16 @@ struct Index {
         }
       }
 
+      // 断网时免等 HTTP 超时，立即走 L2 本地缓存或 L3 离线天文
+      if (!WeatherRepo.isOnline()) {
+        const off: WeatherBundle = await WeatherRepo.load(ctx, lat, lon, false);
+        if (seq !== this.weatherReqSeq) return;
+        this.vm.applyWeather(off);
+        this.syncThemeBg(true);
+        Logger.info('weather(offline): ok=' + off.ok + ' stale=' + off.stale);
+        return;
+      }
+
       const days: DayData[] = await ApiSource.week(lat, lon);
       if (seq !== this.weatherReqSeq) return;
       if (days.length > 0) {
@@ -403,6 +415,28 @@ struct Index {
     const h: number = d.getHours();
     const m: number = d.getMinutes();
     return (h < 10 ? '0' : '') + h.toString() + ':' + (m < 10 ? '0' : '') + m.toString();
+  }
+
+  /** 将当前选中夜的最佳观测窗口加入系统日历并提前 30 分钟提醒（Calendar Kit 零审批） */
+  private async scheduleWindowReminder(): Promise<void> {
+    if (this.vm.isAstroOnly || this.result.window === null) {
+      this.showHint('当晚暂无可提醒的观测窗口');
+      return;
+    }
+    const ctx: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
+    const res: ReminderOutcome = await WindowReminder.addWindowReminder(
+      ctx,
+      this.cityName2,
+      this.vm.ymd,
+      this.result.window,
+      this.result.total,
+      this.vm.mwScore,
+      this.result.targetName,
+      this.result.bortle,
+      this.vm.sunRiseSetText,
+      this.vm.astroNightText
+    );
+    this.showHint(res.message);
   }
 
   /** 用系统浏览器打开工信部备案查询页 */
@@ -607,6 +641,7 @@ struct Index {
           }
           if (label.length > 0 && this.vm.cityIndex === -1) {
             this.vm.updateCityName(label);
+            if (this.vm.dayOffset === 0) this.pushWidgetSnapshot();
             console.info('NightWindow geocode -> ' + label);
           }
         });
@@ -1006,6 +1041,9 @@ struct Index {
 
   /** 将当前日期/天象解析出的主题背景同步（带平滑交叉淡入） */
   private syncThemeBg(animate: boolean): void {
+    if (this.vm.dayOffset === 0) {
+      this.pushWidgetSnapshot();
+    }
     const idx: number = this.vm.theme.bgIndex;
     if (idx < 0 || idx >= this.bgList.length) return;
     if (!animate) {
@@ -1017,6 +1055,43 @@ struct Index {
       return;
     }
     this.crossFadeBg(idx);
+  }
+
+  /** 将今夜最新观测快照同步给所有已添加到桌面的万能卡片（0 额外气象接口开销） */
+  private pushWidgetSnapshot(): void {
+    try {
+      const ctx: common.Context = getContext(this) as common.Context;
+      const astroOnly: boolean = this.vm.isAstroOnly;
+      const winText: string = astroOnly
+        ? '离线天文模式'
+        : (this.result.window !== null
+          ? this.result.window.text
+          : (this.result.wet ? '今夜有雨' : '今晚无窗口'));
+      const moonPct: number = Math.round(this.result.moonIllum * 100);
+      const snap: WidgetSnapshot = {
+        city: WidgetStore.cleanCityName(this.cityName2),
+        shortCity: WidgetStore.makeShortCity(this.cityName2),
+        lat: this.vm.city.lat,
+        lon: this.vm.city.lon,
+        bortle: this.vm.city.bortle,
+        scoreText: astroOnly ? '--' : this.result.total.toString(),
+        scoreVal: astroOnly ? -1 : this.result.total,
+        mwVal: astroOnly ? -1 : this.vm.mwScore,
+        mwText: astroOnly ? '离线天文' : ('银河 ' + this.vm.mwScore.toString()),
+        grade: astroOnly ? '离线' : this.result.grade,
+        gradeColor: astroOnly ? '#9CA3AF' : this.gradeColor(this.result.total),
+        windowText: winText,
+        sunText: this.vm.sunRiseSetText,
+        astroText: this.vm.astroNightText,
+        moonText: this.vm.moonPhaseLabel + ' ' + moonPct.toString() + '% · ' + this.result.targetName,
+        bgIndex: this.vm.theme.bgIndex,
+        dateKey: TonightViewModel.todayKey(),
+        updatedClock: this.clock.length > 0 ? this.clock : WidgetStore.nowClock()
+      };
+      WidgetStore.syncFromApp(ctx, snap);
+    } catch (e) {
+      // 卡片同步异常不影响主界面
+    }
   }
 
   /** 分数对应的语义色（用于等级色点） */
@@ -3060,8 +3135,8 @@ struct Index {
           Divider().color('#33FFFFFF').margin({ bottom: 14 })
         }
 
-        // 观测窗口
-        Row() {
+        // 观测窗口 + 零审批日历提醒入口
+        Row({ space: 8 }) {
           Text(this.vm.dateText)
             .fontSize(12)
             .fontColor('#999999')
@@ -3072,8 +3147,20 @@ struct Index {
               : this.result.window.text))
             .fontSize(13)
             .fontColor('#FFFFFF')
+          if (!this.vm.isAstroOnly && this.result.window !== null) {
+            Text('加提醒')
+              .fontSize(10)
+              .fontColor('#E6FFFFFF')
+              .padding({ left: 8, right: 8, top: 3, bottom: 3 })
+              .borderRadius(10)
+              .backgroundColor('#1FFFFFFF')
+              .borderWidth(0.5)
+              .borderColor('#33FFFFFF')
+              .onClick(() => { this.scheduleWindowReminder(); })
+          }
         }
         .width('100%')
+        .alignItems(VerticalAlign.Center)
         .padding({ bottom: 10 })
 
         // §7.1 极简逐时云量曲线 + 最佳窗口带（可点按/滑动查看任意小时）
