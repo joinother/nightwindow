@@ -53,6 +53,9 @@ export class FeedbackUploader {
         'actual': r.value,
         'ver': version
       };
+      if (r.hour >= 0 && r.hour <= 23) {
+        item['hour'] = r.hour;
+      }
       return item;
     });
 
@@ -71,7 +74,7 @@ export class FeedbackUploader {
       const rawBody: string = typeof res.result === 'string' ? res.result : '';
       if (res.responseCode >= 200 && res.responseCode < 300
         && ApiAuth.verifyResponse(res.header, rawBody)) {
-        const keys: string[] = batch.map((r: FeedbackRecord) => r.dateKey);
+        const keys: string[] = batch.map((r: FeedbackRecord) => r.recordKey);
         await FeedbackStore.markUploaded(ctx, keys);
         Logger.info('feedback uploaded: ' + keys.length.toString());
         return keys.length;

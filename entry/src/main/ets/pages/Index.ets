@@ -1,7 +1,7 @@
 import { TonightViewModel, DayScore, CITIES } from '../viewmodel/TonightViewModel';
 import { ScoreResult, City, DayData } from '../core/data/Models';
 import { DarkHint, resolveDarkHintName } from '../core/data/DarkSites';
-import { FeedbackStats, FeedbackStore } from '../common/FeedbackStore';
+import { FeedbackStats, FeedbackStore, NightSlotInfo } from '../common/FeedbackStore';
 import { FavoritePlace, FavoriteStore } from '../common/FavoriteStore';
 import { WindowReminder, ReminderOutcome } from '../common/WindowReminder';
 import { WidgetSnapshot, WidgetStore } from '../common/WidgetStore';
@@ -49,6 +49,8 @@ struct Index {
   @Local fbTodayVal: number = -1;
   @Local fbCount: number = 0;
   @Local fbBias: number = 0;
+  @Local fbInNight: boolean = false;
+  @Local fbSlotLabel: string = '';
   @Local gridLoading: boolean = false;
   @Local gridHint: string = '';
   @Local mapError: string = '';
@@ -422,13 +424,25 @@ struct Index {
     }
   }
 
+  private async syncFeedbackSlotState(): Promise<void> {
+    try {
+      const ctx: common.Context = getContext(this) as common.Context;
+      const slot: NightSlotInfo = FeedbackStore.currentNightSlot();
+      this.fbInNight = slot.inNight;
+      this.fbSlotLabel = slot.slotLabel;
+      this.fbTodayVal = slot.inNight ? await FeedbackStore.get(ctx, slot.slotKey) : -1;
+    } catch (e) {
+      // ignore
+    }
+  }
+
   private async applyLearnedBias(): Promise<void> {
     try {
       const ctx: common.Context = getContext(this) as common.Context;
       const st: FeedbackStats = await FeedbackStore.stats(ctx);
       this.fbCount = st.count;
       this.fbBias = st.bias;
-      this.fbTodayVal = await FeedbackStore.get(ctx, TonightViewModel.todayKey());
+      await this.syncFeedbackSlotState();
       setCloudBias(st.bias);
       if (st.bias !== 0) {
         this.vm.refresh();
@@ -439,14 +453,27 @@ struct Index {
     }
   }
 
-  /** 记录今晚天空实况（0 全晴 / 1 少云 / 2 多云 / 3 阴天），实时更新本地云量偏差并按设置决定是否匿名上报 */
+  /** 记录当前夜间 2 小时时段的天空实况（0 无云透亮 / 1 少量薄云 / 2 多云遮挡 / 3 阴天无星），对齐当小时预报云量且同档去重 */
   private async recordTonightFeedback(val: number): Promise<void> {
     try {
+      const slot: NightSlotInfo = FeedbackStore.currentNightSlot();
+      this.fbInNight = slot.inNight;
+      this.fbSlotLabel = slot.slotLabel;
+      if (!slot.inNight) {
+        this.showHint(I18n.tFor(this.curLang, 'fb_daytime_hint'));
+        return;
+      }
+      // 同一 2 小时时段内重复点击已选中的同一档，直接跳过避免重复上报
+      if (val === this.fbTodayVal) {
+        return;
+      }
       const ctx: common.Context = getContext(this) as common.Context;
-      const key: string = TonightViewModel.todayKey();
-      // 还原未经偏置调整的原始预报云量，防止重复校准叠加漂移
-      const rawPredicted: number = Math.max(0, Math.min(100, Math.round(this.result.cloudPct - getCloudBias())));
-      await FeedbackStore.save(ctx, key, val, rawPredicted, this.vm.city.lat, this.vm.city.lon);
+      // 优先取当前小时的原始预报云量（精准对齐前半夜/后半夜天气变化），无逐时数据时回退去偏置后的窗口云量
+      let rawPredicted: number = Math.max(0, Math.min(100, Math.round(this.result.cloudPct - getCloudBias())));
+      if (this.vm.currentHourly.length > slot.hourIdx) {
+        rawPredicted = Math.max(0, Math.min(100, Math.round(this.vm.currentHourly[slot.hourIdx].cloud)));
+      }
+      await FeedbackStore.save(ctx, slot.slotKey, val, rawPredicted, this.vm.city.lat, this.vm.city.lon);
       this.fbTodayVal = val;
       const st: FeedbackStats = await FeedbackStore.stats(ctx);
       this.fbCount = st.count;
@@ -1953,9 +1980,10 @@ struct Index {
     }, 160);
   }
 
-  /** 每分钟更新时间，跨天自动重算并重取天气 */
+  /** 每分钟更新时间，跨天自动重算并重取天气，并同步夜间 2 小时实况分桶状态 */
   private tickMinute(): void {
     this.updateClock();
+    this.syncFeedbackSlotState();
     if (TonightViewModel.syncToday()) {
       console.info('NightWindow date rolled over, refreshing');
       this.vm.dateEpoch = this.vm.dateEpoch + 1;
@@ -3591,13 +3619,18 @@ struct Index {
             .padding({ top: 2, bottom: 12 })
         }
 
-        // 今晚天空实况校准（4 档极简一键录入，满 3 晚自动学习当地云量偏差；开启匿名统计时同步脱敏上报）
+        // 当前天空实况校准（仅夜间 18:00–06:59 开放，按 2 小时时段分桶对齐当小时云量，同档自动去重）
         if (!this.vm.isAstroOnly && this.vm.dayOffset === 0) {
           Column({ space: 8 }) {
-            Row() {
+            Row({ space: 6 }) {
               Text(this.tr('fb_title'))
                 .fontSize(12)
                 .fontColor('#CCCCCC')
+              if (this.fbInNight && this.fbSlotLabel.length > 0) {
+                Text(this.fbSlotLabel)
+                  .fontSize(10)
+                  .fontColor('#8C8C8C')
+              }
               Blank()
               if (this.fbCount > 0) {
                 Text(this.tr('fb_reset'))
@@ -3608,33 +3641,41 @@ struct Index {
               }
             }
             .width('100%')
+            .alignItems(VerticalAlign.Center)
 
-            Row({ space: 6 }) {
-              ForEach([0, 1, 2, 3], (val: number) => {
-                Text(this.tr('fb_opt_' + val.toString()))
-                  .fontSize(11)
-                  .maxLines(1)
-                  .textOverflow({ overflow: TextOverflow.Ellipsis })
-                  .textAlign(TextAlign.Center)
-                  .layoutWeight(1)
-                  .fontColor(this.fbTodayVal === val ? '#0A0A0A' : '#E6E6E6')
-                  .fontWeight(this.fbTodayVal === val ? FontWeight.Medium : FontWeight.Regular)
-                  .padding({ top: 7, bottom: 7, left: 4, right: 4 })
-                  .borderRadius(12)
-                  .backgroundColor(this.fbTodayVal === val ? '#F2FFFFFF' : '#18FFFFFF')
-                  .borderWidth(0.5)
-                  .borderColor(this.fbTodayVal === val ? '#FFFFFF' : '#2BFFFFFF')
-                  .onClick(() => { this.recordTonightFeedback(val); })
-              }, (val: number) => val.toString() + '_' + this.curLang + '_' + this.fbTodayVal.toString())
+            if (this.fbInNight) {
+              Row({ space: 6 }) {
+                ForEach([0, 1, 2, 3], (val: number) => {
+                  Text(this.tr('fb_opt_' + val.toString()))
+                    .fontSize(10.5)
+                    .maxLines(1)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    .textAlign(TextAlign.Center)
+                    .layoutWeight(1)
+                    .fontColor(this.fbTodayVal === val ? '#0A0A0A' : '#E6E6E6')
+                    .fontWeight(this.fbTodayVal === val ? FontWeight.Medium : FontWeight.Regular)
+                    .padding({ top: 7, bottom: 7, left: 3, right: 3 })
+                    .borderRadius(12)
+                    .backgroundColor(this.fbTodayVal === val ? '#F2FFFFFF' : '#18FFFFFF')
+                    .borderWidth(0.5)
+                    .borderColor(this.fbTodayVal === val ? '#FFFFFF' : '#2BFFFFFF')
+                    .onClick(() => { this.recordTonightFeedback(val); })
+                }, (val: number) => val.toString() + '_' + this.curLang + '_' + this.fbTodayVal.toString() + '_' + this.fbSlotLabel)
+              }
+              .width('100%')
             }
-            .width('100%')
 
-            Text(this.fbCount >= 3
-              ? this.trf('fb_active', this.fbCount.toString(),
-                (this.fbBias > 0 ? '+' : '') + this.fbBias.toString())
-              : (this.fbCount > 0
-                ? this.trf('fb_progress', this.fbCount.toString())
-                : this.tr('fb_prompt')))
+            Text(!this.fbInNight
+              ? (this.fbCount >= 3
+                ? (this.trf('fb_active', this.fbCount.toString(),
+                  (this.fbBias > 0 ? '+' : '') + this.fbBias.toString()) + ' · ' + this.tr('fb_daytime_hint'))
+                : this.tr('fb_daytime_hint'))
+              : (this.fbCount >= 3
+                ? this.trf('fb_active', this.fbCount.toString(),
+                  (this.fbBias > 0 ? '+' : '') + this.fbBias.toString())
+                : (this.fbCount > 0
+                  ? this.trf('fb_progress', this.fbCount.toString())
+                  : this.tr('fb_prompt'))))
               .fontSize(10.5)
               .fontColor(this.fbCount >= 3 ? '#7BE082' : '#8C8C8C')
           }

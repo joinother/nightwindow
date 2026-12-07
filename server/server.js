@@ -701,14 +701,21 @@ async function handleFeedback(req) {
     if (!Number.isInteger(actual) || actual < 0 || actual > 3) continue;
     const verRaw = String(raw.ver || '1.0.0').trim();
     const ver = FEEDBACK_VER_RE.test(verRaw) ? verRaw : 'unknown';
-    lines.push(JSON.stringify({
+    const rec = {
       received: dayTag,
       city_grid: grid,
       date,
       predicted: Math.round(predicted),
       actual,
       ver
-    }));
+    };
+    if (raw.hour !== undefined && raw.hour !== null) {
+      const hr = Number(raw.hour);
+      if (Number.isInteger(hr) && hr >= 0 && hr <= 23) {
+        rec.hour = hr;
+      }
+    }
+    lines.push(JSON.stringify(rec));
   }
   if (lines.length === 0) {
     throw new Error('no_valid_items');

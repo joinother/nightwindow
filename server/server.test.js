@@ -458,11 +458,11 @@ test('POST /v1/feedback validates schema, enforces HMAC auth, and writes anonymo
   const rPrecise = await post({ items: [{ city_grid: '30.6712,104.0621', date: '2026-12-07', predicted: 85, actual: 3, ver: '1.0.0' }] }, true);
   assert.equal(rPrecise.status, 400);
 
-  // 3. Valid anonymous batch accepted and appended to JSONL without PII
+  // 3. Valid anonymous batch accepted and appended to JSONL without PII (supports optional hour bucket)
   const rOk = await post({
     items: [
-      { city_grid: '30.7,104.1', date: '2026-12-07', predicted: 88, actual: 3, ver: '1.0.0' },
-      { city_grid: '38.8,93.3', date: '2026-12-06', predicted: 12, actual: 0, ver: '1.0.0' }
+      { city_grid: '30.7,104.1', date: '2026-12-07', hour: 20, predicted: 88, actual: 3, ver: '1.0.0' },
+      { city_grid: '38.8,93.3', date: '2026-12-06', hour: 2, predicted: 12, actual: 0, ver: '1.0.0' }
     ]
   }, true);
   assert.equal(rOk.status, 200);
@@ -472,6 +472,8 @@ test('POST /v1/feedback validates schema, enforces HMAC auth, and writes anonymo
   const lines = fs.readFileSync(fbFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
   assert.equal(lines.length, 2);
   assert.equal(lines[0].city_grid, '30.7,104.1');
+  assert.equal(lines[0].hour, 20);
   assert.equal(lines[0].actual, 3);
+  assert.equal(lines[1].hour, 2);
   assert.equal('ip' in lines[0], false);
 });
