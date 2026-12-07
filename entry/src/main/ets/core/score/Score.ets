@@ -137,7 +137,7 @@ export function scoreFor(day: DayData, city: City, target: TargetPoint, win: Win
 
   const seg: HourlyWeather[] = win === null ? day.hourly : day.hourly.slice(win.start, win.end + 1);
 
-  // 云量：分层加权后的有效遮蔽（高云只算约 1/3，参考天文通实测权重）
+  // 云量：分层加权后的有效遮蔽（高空卷云通常较薄，透光影响约按 1/3 折算）
   const effCloud = (h: HourlyWeather): number => {
     const low: number = Math.min(100, 0.94 * h.cloudLow);
     const mid: number = Math.min(100, 0.94 * h.cloudMid);

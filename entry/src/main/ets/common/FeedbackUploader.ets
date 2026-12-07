@@ -16,6 +16,12 @@ export class FeedbackUploader {
   private static readonly PATH: string = '/v1/feedback';
   private static readonly ENDPOINT: string = ApiSource.BASE + FeedbackUploader.PATH;
   private static readonly SHARE_KEY: string = 'shareStats';
+  private static readonly DEBOUNCE_MS: number = 4000;
+  private static pendingTimer: number = -1;
+  private static pendingCtx: common.Context | null = null;
+  private static pendingLat: number = 0;
+  private static pendingLon: number = 0;
+  private static pendingVer: string = '1.0.0';
 
   /** 用户是否允许匿名统计（默认开，可随时关闭） */
   static async shareEnabled(ctx: common.Context): Promise<boolean> {
@@ -27,6 +33,57 @@ export class FeedbackUploader {
     const p: preferences.Preferences = await preferences.getPreferences(ctx, 'feedback');
     await p.put(FeedbackUploader.SHARE_KEY, on);
     await p.flush();
+    if (!on) {
+      FeedbackUploader.cancelScheduled();
+    }
+  }
+
+  /**
+   * 4 秒防抖上报：用户在同一夜间时段内连续切换档位时仅在停止点选 4 秒后发 1 次最终值，
+   * 彻底消除“手滑切换产生一堆中间脏记录”的问题。
+   */
+  static scheduleFlush(
+    ctx: common.Context,
+    lat: number,
+    lon: number,
+    version: string,
+    delayMs: number = FeedbackUploader.DEBOUNCE_MS
+  ): void {
+    FeedbackUploader.cancelScheduled();
+    FeedbackUploader.pendingCtx = ctx;
+    FeedbackUploader.pendingLat = lat;
+    FeedbackUploader.pendingLon = lon;
+    FeedbackUploader.pendingVer = version;
+    FeedbackUploader.pendingTimer = setTimeout(() => {
+      const c: common.Context | null = FeedbackUploader.pendingCtx;
+      const la: number = FeedbackUploader.pendingLat;
+      const lo: number = FeedbackUploader.pendingLon;
+      const v: string = FeedbackUploader.pendingVer;
+      FeedbackUploader.pendingTimer = -1;
+      FeedbackUploader.pendingCtx = null;
+      if (c !== null) {
+        FeedbackUploader.flush(c, la, lo, v).catch(() => {});
+      }
+    }, Math.max(0, delayMs));
+  }
+
+  /** 取消挂起的防抖定时器（撤回隐私同意或组件销毁时调用） */
+  static cancelScheduled(): void {
+    if (FeedbackUploader.pendingTimer > 0) {
+      clearTimeout(FeedbackUploader.pendingTimer);
+      FeedbackUploader.pendingTimer = -1;
+    }
+    FeedbackUploader.pendingCtx = null;
+  }
+
+  /** 抽屉关闭或应用退后台时兜底：若有挂起的防抖任务则立刻取消定时器并马上上报 */
+  static async flushPendingNow(ctx: common.Context, lat: number, lon: number, version: string): Promise<number> {
+    const hadScheduled: boolean = FeedbackUploader.pendingTimer > 0;
+    FeedbackUploader.cancelScheduled();
+    if (!hadScheduled) {
+      return 0;
+    }
+    return await FeedbackUploader.flush(ctx, lat, lon, version);
   }
 
   /**
@@ -55,6 +112,15 @@ export class FeedbackUploader {
       };
       if (r.hour >= 0 && r.hour <= 23) {
         item['hour'] = r.hour;
+      }
+      if (r.humidity >= 0 && r.humidity <= 100) {
+        item['humidity'] = Math.round(r.humidity);
+      }
+      if (r.dewSpread >= -50 && r.dewSpread <= 60) {
+        item['dew_spread'] = Math.round(r.dewSpread);
+      }
+      if (r.bortle >= 1 && r.bortle <= 9) {
+        item['bortle'] = Math.round(r.bortle);
       }
       return item;
     });

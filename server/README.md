@@ -76,7 +76,7 @@ nginx 覆盖 XFF 与可信 loopback 配置配套生效，既有 Key 保留在原
 1. 在服务器本地备份现有代码、unit、nginx 配置与缓存，记录实际运行用户及现有 drop-in；
    不输出或下载 `/etc/nightwindow-api.env` 内容。确认 Node.js 18+（内置 fetch）。
 2. 创建专用系统用户/组 `nightwindow`，禁用登录、无 sudo、无额外组；先确认同名账户未被其他服务使用。
-3. 将 **server.js、limits.js 和 quota.js 一起**安装到 `/opt/nightwindow-api/`；代码由 root 持有，服务用户只读。
+3. 将 **server.js、auth.js、limits.js 和 quota.js 一起**安装到 `/opt/nightwindow-api/`；代码由 root 持有，服务用户只读。
    保留现有 `/etc/nightwindow-api.env` 的 root:root 0600；系统级 systemd 读取 EnvironmentFile，
    无需为了非 root 服务扩大密钥文件读权限。环境变量仍由服务进程使用。
 4. 停服迁移窗口内核对 `/var/lib/nightwindow` 及缓存不是符号链接、没有其他服务数据，
@@ -152,3 +152,42 @@ curl "http://127.0.0.1:8090/v1/grid?lat=30.67&lon=104.06&span=150&n=5"
 
 从项目根目录运行 `node --test server/*.test.js`。仅使用 Node 内置测试框架；
 HTTP 测试监听临时 loopback 端口，天气上游完全模拟，不读取真实密钥或访问上游服务。
+
+## 备份与灾备恢复
+
+### 备份分布
+
+| 资产 | 备份位置 | 频率与说明 |
+| --- | --- | --- |
+| 完整源码（含 `server/`） | GitHub `joinother/nightwindow` + Gitee 私有仓 `yang-jiexuan000/nightwindow` | 本机 Mac `launchd`（`scripts/gitee-mirror-auto.sh`）每周一 11:25 与每天 23:25 自动同步完整历史 |
+| 运行数据（`feedback.jsonl`、`qw-usage.json`） | Gitee 私有仓 `yang-jiexuan000/skyinstrument-ops-records`（`metrics/nw-*`） | ECS `skyinstrument-git-sync.timer` 每日 08:30 自动推送（推前扫描敏感信息；`wx-cache.json` 临时缓存不入库） |
+| 服务器每日打包 | ECS `/srv/backup/site-YYYYMMDD.tar.gz` + `manifest-YYYYMMDD.sha256` | ECS `skyinstrument-backup.timer` 每日 03:20 打包 `nightwindow-api/*.js`、`nightwindow-api.service` 及 `nightwindow/{feedback.jsonl,qw-usage.json}`（排除 `.env` 密钥与缓存），留 14 天；配合阿里云 ECS 7 天自动磁盘快照 |
+| 密钥（不进 Git/备份包） | 离线加密保管（密码管理器 / 离线加密介质） | 必须保存 `/etc/nightwindow-api.env`（尤其是 `NW_SIGN_PRIVATE_KEY_B64` 与 `NW_REQ_SECRET`，需与已发布客户端配套，切勿随意重生成）及发布签名材料 |
+
+### 新机快速重建步骤
+
+```bash
+# 1. 创建专用非 root 系统用户与目录
+id -u nightwindow >/dev/null 2>&1 || useradd --system --no-create-home --shell /sbin/nologin nightwindow
+mkdir -p /opt/nightwindow-api /var/lib/nightwindow
+
+# 2. 部署 4 个服务端文件与 systemd 单元（来自仓库 server/ 或备份包 restore/nightwindow-api/）
+install -m 644 server/{server.js,auth.js,limits.js,quota.js} /opt/nightwindow-api/
+install -m 644 server/nightwindow-api.service /etc/systemd/system/nightwindow-api.service
+
+# 3. 恢复历史运行数据（来自备份包或 skyinstrument-ops-records 私有仓 metrics/）
+cp metrics/nw-feedback.jsonl /var/lib/nightwindow/feedback.jsonl
+cp metrics/nw-qw-usage.json  /var/lib/nightwindow/qw-usage.json
+chown -R nightwindow:nightwindow /var/lib/nightwindow
+chmod 700 /var/lib/nightwindow && chmod 600 /var/lib/nightwindow/*
+
+# 4. 从离线加密备份原样恢复 /etc/nightwindow-api.env（必须 root:root 0600）
+chmod 600 /etc/nightwindow-api.env && chown root:root /etc/nightwindow-api.env
+
+# 5. 启动并校验
+systemctl daemon-reload
+systemctl enable --now nightwindow-api.service
+curl -s http://127.0.0.1:8090/healthz
+```
+
+> 整机（含 nginx、TLS 证书与星象仪站点）重建流程见星象仪仓库 `docs/ops/RECOVERY.md`。

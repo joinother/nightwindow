@@ -1,5 +1,5 @@
 import { TonightViewModel, DayScore, CITIES } from '../viewmodel/TonightViewModel';
-import { ScoreResult, City, DayData } from '../core/data/Models';
+import { ScoreResult, City, DayData, HourlyWeather } from '../core/data/Models';
 import { DarkHint, resolveDarkHintName } from '../core/data/DarkSites';
 import { FeedbackStats, FeedbackStore, NightSlotInfo } from '../common/FeedbackStore';
 import { FavoritePlace, FavoriteStore } from '../common/FavoriteStore';
@@ -437,6 +437,26 @@ struct Index {
     }
   }
 
+  private scheduleFeedbackUpload(): void {
+    if (!PrivacyService.isAllowed(this.privacyStatus)) return;
+    try {
+      const ctx: common.Context = getContext(this) as common.Context;
+      FeedbackUploader.scheduleFlush(ctx, this.vm.city.lat, this.vm.city.lon, '1.0.0', 4000);
+    } catch (e) {
+      console.warn('scheduleFeedbackUpload failed');
+    }
+  }
+
+  private flushFeedbackPendingNow(): void {
+    if (!PrivacyService.isAllowed(this.privacyStatus)) return;
+    try {
+      const ctx: common.Context = getContext(this) as common.Context;
+      FeedbackUploader.flushPendingNow(ctx, this.vm.city.lat, this.vm.city.lon, '1.0.0').catch(() => {});
+    } catch (e) {
+      console.warn('flushFeedbackPendingNow failed');
+    }
+  }
+
   private async syncFeedbackSlotState(): Promise<void> {
     try {
       const ctx: common.Context = getContext(this) as common.Context;
@@ -483,12 +503,25 @@ struct Index {
         return;
       }
       const ctx: common.Context = getContext(this) as common.Context;
-      // 优先取当前小时的原始预报云量（精准对齐前半夜/后半夜天气变化），无逐时数据时回退去偏置后的窗口云量
+      // 优先取当前小时的原始预报云量与无隐私气象特征（湿度/露点差/Bortle）
       let rawPredicted: number = Math.max(0, Math.min(100, Math.round(this.result.cloudPct - getCloudBias())));
+      let curHumidity: number = -1;
+      let curDewSpread: number = -999;
       if (this.vm.currentHourly.length > slot.hourIdx) {
-        rawPredicted = Math.max(0, Math.min(100, Math.round(this.vm.currentHourly[slot.hourIdx].cloud)));
+        const hp: HourlyWeather = this.vm.currentHourly[slot.hourIdx];
+        rawPredicted = Math.max(0, Math.min(100, Math.round(hp.cloud)));
+        if (Number.isFinite(hp.humidity) && hp.humidity >= 0 && hp.humidity <= 100) {
+          curHumidity = Math.round(hp.humidity);
+        }
+        if (Number.isFinite(hp.temp) && Number.isFinite(hp.dewPoint) && hp.dewPoint > -500) {
+          curDewSpread = Math.round(hp.temp - hp.dewPoint);
+        }
       }
-      await FeedbackStore.save(ctx, slot.slotKey, val, rawPredicted, this.vm.city.lat, this.vm.city.lon);
+      await FeedbackStore.save(
+        ctx, slot.slotKey, val, rawPredicted,
+        this.vm.city.lat, this.vm.city.lon,
+        curHumidity, curDewSpread, this.vm.city.bortle
+      );
       this.fbTodayVal = val;
       const st: FeedbackStats = await FeedbackStore.stats(ctx, this.vm.city.lat, this.vm.city.lon);
       this.fbCount = st.count;
@@ -503,7 +536,8 @@ struct Index {
         this.showHint(I18n.tfFor(this.curLang, 'fb_saved_progress', st.count.toString()));
       }
       if (this.shareStats) {
-        this.flushFeedback();
+        // 4 秒防抖合并上报，防止手滑连续切换产生中间态脏记录
+        this.scheduleFeedbackUpload();
       }
     } catch (e) {
       console.warn('recordTonightFeedback failed');
@@ -2015,11 +2049,13 @@ struct Index {
     this.clock = (h < 10 ? '0' : '') + h.toString() + ':' + (m < 10 ? '0' : '') + m.toString();
   }
 
-  /** 重力感应：机身倾斜映射成 -1..1，驱动背景景深视差 */
+  /** 重力感应：机身倾斜映射成 -1..1，驱动背景景深视差（仅前台启用 + 静止死区节流降功耗） */
   private bindTilt(): void {
     if (this.tiltBound) return;
+    if (AppStorage.get<boolean>('appInForeground') === false) return;
     try {
       this.screenRot = display.getDefaultDisplaySync().rotation;
+      this.hasBase = false;
       sensor.on(sensor.SensorId.GRAVITY, (d: sensor.GravityResponse) => {
         if (!this.hasBase) {
           this.baseGX = d.x;
@@ -2046,19 +2082,37 @@ struct Index {
 
         const nx: number = Math.max(-1, Math.min(1, hx / 3.0));
         const ny: number = Math.max(-1, Math.min(1, vy / 3.0));
-        this.tiltX = this.tiltX * 0.86 + nx * 0.14;
-        this.tiltY = this.tiltY * 0.86 + ny * 0.14;
+        const nextX: number = this.tiltX * 0.86 + nx * 0.14;
+        const nextY: number = this.tiltY * 0.86 + ny * 0.14;
+
+        // 静止死区：机身放平不动时不触发 @Local 脏标记，避免无意义全屏重绘降功耗
+        if (Math.abs(nextX - this.tiltX) > 0.008 || Math.abs(nextY - this.tiltY) > 0.008) {
+          this.tiltX = nextX;
+          this.tiltY = nextY;
+        }
 
         if (this.tiltSamples < 3) {
           this.tiltSamples = this.tiltSamples + 1;
           console.info('NightWindow tilt rot=' + this.screenRot + ' raw=' + d.x.toFixed(2) + '/'
             + d.y.toFixed(2) + ' -> ' + this.tiltX.toFixed(2) + '/' + this.tiltY.toFixed(2));
         }
-      }, { interval: 50000000 });
+      }, { interval: 66000000 });
       this.tiltBound = true;
     } catch (e) {
       console.warn('tilt sensor unavailable');
     }
+  }
+
+  /** 立即释放重力传感器（退后台 / 页面隐藏 / 撤回隐私 / 销毁时必须调用，杜绝后台功耗占用） */
+  private unbindTilt(): void {
+    if (!this.tiltBound) return;
+    try {
+      sensor.off(sensor.SensorId.GRAVITY);
+    } catch (e) {
+      console.warn('sensor off failed');
+    }
+    this.tiltBound = false;
+    this.hasBase = false;
   }
 
   private syncScreenRotation(): void {
@@ -2220,10 +2274,8 @@ struct Index {
 
   private executeRevokePrivacyConsent(): void {
     const ctx: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
-    if (this.tiltBound) {
-      try { sensor.off(sensor.SensorId.GRAVITY); } catch (e) {}
-      this.tiltBound = false;
-    }
+    this.unbindTilt();
+    FeedbackUploader.cancelScheduled();
     this.shareStats = false;
     FeedbackUploader.setShare(ctx, false);
     const revoked: boolean = PrivacyService.revokeConsent();
@@ -2279,13 +2331,21 @@ struct Index {
   }
 
   onPageShow(): void {
+    this.updateClock();
+    if (this.minuteTimer <= 0) {
+      this.minuteTimer = setInterval(() => { this.tickMinute(); }, 60000);
+    }
     const prevLocGranted: boolean = this.permSnap.locationGranted;
     this.refreshPermissionsAndPrivacy(true);
     if (PrivacyService.isAllowed(this.privacyStatus)) {
       if (!this.privacyServicesStarted) {
         this.startPrivacyGatedServices();
-      } else if (!prevLocGranted && this.permSnap.locationGranted) {
-        this.autoLocateIfGranted();
+      } else {
+        // 回到前台恢复重力视差监听
+        this.bindTilt();
+        if (!prevLocGranted && this.permSnap.locationGranted) {
+          this.autoLocateIfGranted();
+        }
       }
     }
 
@@ -2305,6 +2365,16 @@ struct Index {
     }
   }
 
+  onPageHide(): void {
+    // 华为功耗标准：退后台/灭屏必须立刻停掉传感器与周期定时器，零后台硬件占用
+    this.unbindTilt();
+    if (this.minuteTimer > 0) { clearInterval(this.minuteTimer); this.minuteTimer = -1; }
+    if (this.idleTimer > 0) { clearTimeout(this.idleTimer); this.idleTimer = -1; }
+    if (this.bgSwapTimer > 0) { clearTimeout(this.bgSwapTimer); this.bgSwapTimer = -1; }
+    // 若有挂起的实况反馈防抖任务，退后台前立即补刷最终值
+    this.flushFeedbackPendingNow();
+  }
+
   onBackPress(): boolean {
     if (this.showNaviPicker) {
       this.closeNaviPicker();
@@ -2319,6 +2389,7 @@ struct Index {
 
   aboutToDisappear(): void {
     PrivacyService.unsubscribeStateChange();
+    FeedbackUploader.cancelScheduled();
     if (this.minuteTimer > 0) { clearInterval(this.minuteTimer); this.minuteTimer = -1; }
     if (this.idleTimer > 0) { clearTimeout(this.idleTimer); this.idleTimer = -1; }
     if (this.gridFetchTimer > 0) { clearTimeout(this.gridFetchTimer); this.gridFetchTimer = -1; }
@@ -2327,14 +2398,7 @@ struct Index {
     if (this.hintTimer > 0) { clearTimeout(this.hintTimer); this.hintTimer = -1; }
     if (this.bgSwapTimer > 0) { clearTimeout(this.bgSwapTimer); this.bgSwapTimer = -1; }
     this.releaseHeatmap();
-    if (this.tiltBound) {
-      try {
-        sensor.off(sensor.SensorId.GRAVITY);
-      } catch (e) {
-        console.warn('sensor off failed');
-      }
-      this.tiltBound = false;
-    }
+    this.unbindTilt();
   }
 
   build() {
@@ -2345,7 +2409,7 @@ struct Index {
         .height('100%')
         .objectFit(ImageFit.Cover)
         .interpolation(ImageInterpolation.High)
-        .blur(this.scrollProgress * 36)
+        .blur(this.scrollProgress > 0.01 ? this.scrollProgress * 36 : 0)
         .scale({ x: 1.06, y: 1.06 })
         .translate({ x: this.tiltX * 10, y: this.tiltY * 10 })
         .onComplete((e) => {
@@ -2359,7 +2423,7 @@ struct Index {
         .height('100%')
         .objectFit(ImageFit.Cover)
         .interpolation(ImageInterpolation.High)
-        .blur(this.scrollProgress * 36)
+        .blur(this.scrollProgress > 0.01 ? this.scrollProgress * 36 : 0)
         .opacity(this.bgLayerBOpacity)
         .scale({ x: 1.06, y: 1.06 })
         .translate({ x: this.tiltX * 10, y: this.tiltY * 10 })
@@ -2467,6 +2531,7 @@ struct Index {
       backgroundColor: '#121212',
       onDisappear: () => {
         this.sheetPage = 'main';
+        this.flushFeedbackPendingNow();
       }
     })
   }

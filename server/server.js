@@ -13,6 +13,7 @@ const { UpstreamQuota } = require('./quota');
 const { ExpiringCache, createRateLimiter, parseTrustedProxy, clientIp,
   readNumber, readCoordinates, createUpstreamScheduler } = require('./limits');
 const { createAuthGuard } = require('./auth');
+const { createFeedbackManager } = require('./feedback');
 
 const PORT = Number(process.env.NW_PORT || 8090);
 const QW_HOST = process.env.QW_HOST || 'mn6hf38tay.re.qweatherapi.com';
@@ -28,6 +29,10 @@ const auth = createAuthGuard({
   reqSecret: process.env.NW_REQ_SECRET || '',
   authMode: process.env.NW_AUTH_MODE || 'strict',
   signPrivateKey: process.env.NW_SIGN_PRIVATE_KEY_B64 || process.env.NW_SIGN_PRIVATE_KEY || ''
+});
+const feedbackMgr = createFeedbackManager({
+  filePath: FEEDBACK_FILE,
+  log: (...a) => console.log(new Date().toISOString(), ...a)
 });
 
 
@@ -514,6 +519,8 @@ async function handleWeek(u) {
   const age = Math.max(0, Math.round((Date.now() - got.ts) / 1000));
   const body = { ok: true, age, hours: got.hours };
   if (air) body.air = air;
+  const crowd = feedbackMgr.crowdSummary(lat, lon);
+  if (crowd) body.crowd = crowd;
   if (got.stale) body.stale = true;
   if (got.degraded) body.degraded = got.degraded;
   return body;
@@ -621,14 +628,13 @@ async function handleWx(u) {
   const pt = { lat, lon, age, hours: hasHours ? got.hours : null };
   if (air) pt.air = air;
   const body = { ok: hasHours, oldestAge: age ?? 0, points: [pt] };
+  const crowd = feedbackMgr.crowdSummary(lat, lon);
+  if (crowd) body.crowd = crowd;
   if (got && got.stale) body.stale = true;
   if (got && got.degraded) body.degraded = got.degraded;
   return body;
 }
 
-const FEEDBACK_GRID_RE = /^(-?\d{1,2}\.\d),(-?\d{1,3}\.\d)$/;
-const FEEDBACK_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
-const FEEDBACK_VER_RE = /^[A-Za-z0-9._-]{1,24}$/;
 const MAX_FEEDBACK_BODY = 16 * 1024;
 const MAX_FEEDBACK_ITEMS = 30;
 
@@ -667,9 +673,10 @@ function readJsonBody(req, maxBytes) {
 
 /**
  * 接收客户端匿名云量实况反馈（POST /v1/feedback）：
- * 隐私边界：不记录 IP/UA/设备号，仅校验并落盘 0.1° 粗化网格 + 日期 + 预报云量 + 实况档位。
+ * 隐私边界：不落盘 IP/UA/设备号，仅通过内存日轮换随机盐做同槽去重与合并覆盖，
+ * 并维护近 2 小时 0.5° 粗网格周边实况速报（K-匿名 n >= 3）。
  */
-async function handleFeedback(req) {
+async function handleFeedback(req, ip) {
   if ((req.method || 'GET').toUpperCase() !== 'POST') {
     throw new Error('method_not_allowed');
   }
@@ -680,55 +687,7 @@ async function handleFeedback(req) {
   if (body.items.length > MAX_FEEDBACK_ITEMS) {
     throw new Error('too_many_items');
   }
-  const dayTag = new Date().toISOString().slice(0, 10);
-  const lines = [];
-  for (const raw of body.items) {
-    if (!raw || typeof raw !== 'object') continue;
-    const grid = String(raw.city_grid || '').trim();
-    const gm = FEEDBACK_GRID_RE.exec(grid);
-    if (!gm) continue;
-    const glat = Number(gm[1]);
-    const glon = Number(gm[2]);
-    if (!Number.isFinite(glat) || !Number.isFinite(glon)
-      || glat < -90 || glat > 90 || glon < -180 || glon > 180) {
-      continue;
-    }
-    const date = String(raw.date || '').trim();
-    if (!FEEDBACK_DATE_RE.test(date)) continue;
-    const predicted = Number(raw.predicted);
-    const actual = Number(raw.actual);
-    if (!Number.isFinite(predicted) || predicted < 0 || predicted > 100) continue;
-    if (!Number.isInteger(actual) || actual < 0 || actual > 3) continue;
-    const verRaw = String(raw.ver || '1.0.0').trim();
-    const ver = FEEDBACK_VER_RE.test(verRaw) ? verRaw : 'unknown';
-    const rec = {
-      received: dayTag,
-      city_grid: grid,
-      date,
-      predicted: Math.round(predicted),
-      actual,
-      ver
-    };
-    if (raw.hour !== undefined && raw.hour !== null) {
-      const hr = Number(raw.hour);
-      if (Number.isInteger(hr) && hr >= 0 && hr <= 23) {
-        rec.hour = hr;
-      }
-    }
-    lines.push(JSON.stringify(rec));
-  }
-  if (lines.length === 0) {
-    throw new Error('no_valid_items');
-  }
-  try {
-    fs.mkdirSync(path.dirname(FEEDBACK_FILE), { recursive: true });
-    fs.appendFileSync(FEEDBACK_FILE, lines.join('\n') + '\n', 'utf8');
-  } catch (e) {
-    log('feedback write fail:', e.message);
-    throw new Error('storage_error');
-  }
-  log('feedback accepted:', lines.length);
-  return { ok: true, accepted: lines.length };
+  return feedbackMgr.ingest(body.items, ip);
 }
 
 const server = http.createServer(async (req, res) => {
@@ -757,14 +716,17 @@ const server = http.createServer(async (req, res) => {
     if (u.pathname === '/v1/grid') return send(200, await handleGrid(u), true);
     if (u.pathname === '/v1/world') return send(200, await handleWorld(), true);
     if (u.pathname === '/v1/week') return send(200, await handleWeek(u), true);
-    if (u.pathname === '/v1/feedback') return send(200, await handleFeedback(req), true);
+    if (u.pathname === '/v1/feedback') return send(200, await handleFeedback(req, ip), true);
     send(404, { ok: false, error: 'not_found' });
   } catch (e) {
     send(400, { ok: false, error: e.message });
   }
 });
 
-server.on('close', () => clearTimeout(saveTimer));
+server.on('close', () => {
+  clearTimeout(saveTimer);
+  feedbackMgr.flushAll();
+});
 
 if (require.main === module) {
   loadCache();
@@ -773,8 +735,9 @@ if (require.main === module) {
 
   for (const sig of ['SIGTERM', 'SIGINT']) {
     process.on(sig, () => {
-      log('shutting down, flushing cache', sig);
+      log('shutting down, flushing cache & pending feedback', sig);
       saveNow();
+      feedbackMgr.flushAll();
       process.exit(0);
     });
   }

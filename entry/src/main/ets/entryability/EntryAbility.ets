@@ -2,6 +2,7 @@ import { AbilityConstant, Configuration, ConfigurationConstant, UIAbility, Want 
 import { window } from '@kit.ArkUI';
 import { errorManager } from '@kit.AbilityKit';
 import { BusinessError } from '@kit.BasicServicesKit';
+import { sensor } from '@kit.SensorServiceKit';
 import { Logger } from '../common/Logger';
 import { I18n } from '../common/I18n';
 import { WidgetStore } from '../common/WidgetStore';
@@ -26,6 +27,7 @@ export default class EntryAbility extends UIAbility {
     Logger.info('EntryAbility onCreate');
     I18n.init(this.context);
     AppStorage.setOrCreate('sysLangEpoch', 0);
+    AppStorage.setOrCreate('appInForeground', true);
     try {
       this.context.getApplicationContext()
         .setColorMode(ConfigurationConstant.ColorMode.COLOR_MODE_DARK);
@@ -71,6 +73,22 @@ export default class EntryAbility extends UIAbility {
     const prev: number = AppStorage.get<number>('sysLangEpoch') ?? 0;
     AppStorage.setOrCreate('sysLangEpoch', prev + 1);
     WidgetStore.repushInCurrentLang(this.context);
+  }
+
+  onForeground(): void {
+    AppStorage.setOrCreate('appInForeground', true);
+    Logger.info('EntryAbility onForeground');
+  }
+
+  onBackground(): void {
+    AppStorage.setOrCreate('appInForeground', false);
+    // 华为功耗标准兜底：无长时任务的应用退后台必须立即释放重力传感器，杜绝后台占用
+    try {
+      sensor.off(sensor.SensorId.GRAVITY);
+    } catch (e) {
+      // 未注册或已释放时忽略
+    }
+    Logger.info('EntryAbility onBackground (gravity sensor released)');
   }
 
   onNewWant(want: Want, launchParam: AbilityConstant.LaunchParam): void {

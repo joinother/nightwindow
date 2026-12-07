@@ -17,6 +17,9 @@ export class FeedbackRecord {
   predicted: number = -1;
   ts: number = 0;
   cityGrid: string = '';
+  humidity: number = -1;
+  dewSpread: number = -999;
+  bortle: number = -1;
 }
 
 export class FeedbackStats {
@@ -129,6 +132,9 @@ export class FeedbackStore {
       r.predicted = parts.length > 1 ? Number(parts[1]) : -1;
       r.ts = parts.length > 3 ? Number(parts[3]) : 0;
       r.cityGrid = parts.length > 4 ? parts[4] : '';
+      r.humidity = parts.length > 5 && parts[5].length > 0 ? Number(parts[5]) : -1;
+      r.dewSpread = parts.length > 6 && parts[6].length > 0 ? Number(parts[6]) : -999;
+      r.bortle = parts.length > 7 && parts[7].length > 0 ? Number(parts[7]) : -1;
       out.push(r);
     }
     return out;
@@ -141,9 +147,8 @@ export class FeedbackStore {
     for (const k of keys) {
       const parts: string[] = (all[k] ?? '').split('|');
       if (parts.length < 2) continue;
-      const tsStr: string = parts.length > 3 ? parts[3] : '0';
-      const gridStr: string = parts.length > 4 ? parts[4] : '';
-      all[k] = parts[0] + '|' + parts[1] + '|1|' + tsStr + (gridStr.length > 0 ? ('|' + gridStr) : '');
+      parts[2] = '1';
+      all[k] = parts.join('|');
     }
     const p: preferences.Preferences = await FeedbackStore.open(ctx);
     await p.put(FeedbackStore.KEY, JSON.stringify(all));
@@ -224,20 +229,33 @@ export class FeedbackStore {
     return s.bias;
   }
 
-  /** 保存指定夜间 2 小时桶的实况反馈（记录当小时未经偏置污染的原始预报云量与 0.1° 网格） */
+  /** 保存指定夜间 2 小时桶的实况反馈（记录当小时未经偏置污染的原始预报云量、0.1° 网格及可选无隐私气象特征） */
   static async save(
     ctx: common.Context,
     slotKey: string,
     value: number,
     predicted: number = -1,
     lat: number = 0,
-    lon: number = 0
+    lon: number = 0,
+    humidity: number = -1,
+    dewSpread: number = -999,
+    bortle: number = -1
   ): Promise<void> {
     const all: Record<string, string> = await FeedbackStore.readAll(ctx);
     const predClamped: number = predicted < 0 ? -1 : Math.max(0, Math.min(100, Math.round(predicted)));
     const gridStr: string = (lat !== 0 || lon !== 0) ? FeedbackStore.gridOf(lat, lon) : '';
-    all[slotKey] = value.toString() + '|' + predClamped.toString()
-      + '|0|' + Date.now().toString() + (gridStr.length > 0 ? ('|' + gridStr) : '');
+    const humStr: string = (Number.isFinite(humidity) && humidity >= 0 && humidity <= 100)
+      ? Math.round(humidity).toString() : '';
+    const dewStr: string = (Number.isFinite(dewSpread) && dewSpread >= -50 && dewSpread <= 60)
+      ? Math.round(dewSpread).toString() : '';
+    const bortleStr: string = (Number.isFinite(bortle) && bortle >= 1 && bortle <= 9)
+      ? Math.round(bortle).toString() : '';
+    let encoded: string = value.toString() + '|' + predClamped.toString()
+      + '|0|' + Date.now().toString() + '|' + gridStr;
+    if (humStr.length > 0 || dewStr.length > 0 || bortleStr.length > 0) {
+      encoded += '|' + humStr + '|' + dewStr + '|' + bortleStr;
+    }
+    all[slotKey] = encoded;
     const p: preferences.Preferences = await FeedbackStore.open(ctx);
     await p.put(FeedbackStore.KEY, JSON.stringify(all));
     await p.flush();

@@ -402,12 +402,14 @@ test('POST /v1/feedback validates schema, enforces HMAC auth, and writes anonymo
     NW_CACHE_FILE: process.env.NW_CACHE_FILE,
     NW_USAGE_FILE: process.env.NW_USAGE_FILE,
     NW_FEEDBACK_FILE: process.env.NW_FEEDBACK_FILE,
+    NW_FB_COALESCE_MS: process.env.NW_FB_COALESCE_MS,
     NW_REQ_SECRET: process.env.NW_REQ_SECRET,
     NW_AUTH_MODE: process.env.NW_AUTH_MODE
   };
   process.env.NW_CACHE_FILE = cacheFile;
   process.env.NW_USAGE_FILE = path.join(dir, 'qw-usage.json');
   process.env.NW_FEEDBACK_FILE = fbFile;
+  process.env.NW_FB_COALESCE_MS = '0';
   process.env.NW_REQ_SECRET = secret;
   process.env.NW_AUTH_MODE = 'strict';
 
