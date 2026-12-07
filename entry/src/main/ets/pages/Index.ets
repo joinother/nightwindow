@@ -3085,6 +3085,35 @@ struct Index {
           })
         }
 
+        // 今夜太阳起落与天文夜（纯离线计算，紧贴逐时云量图，L3 离线模式下照常可用）
+        if (this.vm.sunRiseSetText.length > 0 || this.vm.astroNightText.length > 0) {
+          if (this.isMini) {
+            Column({ space: 3 }) {
+              Text(this.vm.sunRiseSetText)
+                .fontSize(11)
+                .fontColor('#999999')
+              Text(this.vm.astroNightText)
+                .fontSize(11)
+                .fontColor('#B3B3B3')
+            }
+            .alignItems(HorizontalAlign.Start)
+            .width('100%')
+            .padding({ top: 2, bottom: 12 })
+          } else {
+            Row() {
+              Text(this.vm.sunRiseSetText)
+                .fontSize(11)
+                .fontColor('#999999')
+              Blank()
+              Text(this.vm.astroNightText)
+                .fontSize(11)
+                .fontColor('#B3B3B3')
+            }
+            .width('100%')
+            .padding({ top: 2, bottom: 12 })
+          }
+        }
+
         Divider().color('#33FFFFFF')
 
         // 综合分
@@ -3206,7 +3235,7 @@ struct Index {
 
         Divider().color('#33FFFFFF')
 
-        // 月相（§5.1 真实明暗界线 Canvas + 月相名 + 照亮比例与高度角）
+        // 月相（§5.1 真实明暗界线 Canvas + 月相名 + 照亮比例与月出/月落时刻）
         Row({ space: 12 }) {
           MoonPhaseView({ moonAge: this.result.moonAge, moonSize: 36 })
           Column() {
@@ -3218,6 +3247,12 @@ struct Index {
               .fontSize(11)
               .fontColor('#999999')
               .margin({ top: 4 })
+            if (this.vm.moonRiseSetText.length > 0) {
+              Text(this.vm.moonRiseSetText)
+                .fontSize(11)
+                .fontColor('#B3B3B3')
+                .margin({ top: 3 })
+            }
           }
           .alignItems(HorizontalAlign.Start)
           Blank()

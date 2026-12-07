@@ -180,3 +180,146 @@ export function moonPhaseEvent(y: number, m: number, d: number): string {
   if (age0 > 27 && age1 < 2.5) return '新月';
   return '';
 }
+
+/** 单个观测夜（当地 12:00 → 次日 12:00）的太阳、天文夜与月亮起落时刻（纯离线计算） */
+export class RiseSetEvents {
+  sunset: string = '';
+  sunrise: string = '';
+  astroStart: string = '';
+  astroEnd: string = '';
+  moonrise: string = '';
+  moonset: string = '';
+  sunSummary: string = '';
+  astroSummary: string = '';
+  moonSummary: string = '';
+}
+
+function fmtLocalHour(hLocal: number): string {
+  const totalMin: number = Math.round(hLocal * 60);
+  const normMin: number = ((totalMin % 1440) + 1440) % 1440;
+  const hh: number = Math.floor(normMin / 60);
+  const mm: number = normMin % 60;
+  return (hh < 10 ? '0' : '') + hh.toString() + ':' + (mm < 10 ? '0' : '') + mm.toString();
+}
+
+function bisectCrossing(
+  h0: number,
+  h1: number,
+  f0: number,
+  evalFn: (h: number) => number
+): number {
+  let lo: number = h0;
+  let hi: number = h1;
+  let vLo: number = f0;
+  for (let iter = 0; iter < 10; iter++) {
+    const mid: number = (lo + hi) * 0.5;
+    const vMid: number = evalFn(mid);
+    if ((vLo < 0 && vMid < 0) || (vLo >= 0 && vMid >= 0)) {
+      lo = mid;
+      vLo = vMid;
+    } else {
+      hi = mid;
+    }
+  }
+  return (lo + hi) * 0.5;
+}
+
+/**
+ * 计算某观测夜（当地 12:00 到次日 12:00）的日落、日出、天文夜起止（-18°）、月出、月落。
+ * 太阳地平阈值取 -0.833°（含大气折射与视半径）；地心月亮地平阈值取 +0.125°（Meeus 视差+折射修正）。
+ */
+export function computeNightRiseSet(
+  y: number,
+  m: number,
+  d: number,
+  lat: number,
+  lon: number,
+  tzHours: number
+): RiseSetEvents {
+  const out: RiseSetEvents = new RiseSetEvents();
+  const baseJd0: number = julianDay(y, m, d, -tzHours);
+  const SUN_H0: number = -0.833;
+  const ASTRO_H0: number = -18.0;
+  const MOON_H0: number = 0.125;
+
+  const evalSun = (h: number): number => sunAlt(baseJd0 + h / 24.0, lat, lon) - SUN_H0;
+  const evalAstro = (h: number): number => sunAlt(baseJd0 + h / 24.0, lat, lon) - ASTRO_H0;
+  const evalMoon = (h: number): number => moonAlt(baseJd0 + h / 24.0, lat, lon) - MOON_H0;
+
+  let prevH: number = 12.0;
+  let prevSun: number = evalSun(prevH);
+  let prevAstro: number = evalAstro(prevH);
+  let prevMoon: number = evalMoon(prevH);
+
+  let moonriseH: number = -1;
+  let moonsetH: number = -1;
+
+  // 10 分钟步长扫完 24 小时，遇过零点再二分 10 次（精度 ~0.6 秒）
+  const stepH: number = 10.0 / 60.0;
+  for (let i = 1; i <= 144; i++) {
+    const h: number = 12.0 + i * stepH;
+    const curSun: number = evalSun(h);
+    const curAstro: number = evalAstro(h);
+    const curMoon: number = evalMoon(h);
+
+    if (out.sunset.length === 0 && prevSun >= 0 && curSun < 0) {
+      out.sunset = fmtLocalHour(bisectCrossing(prevH, h, prevSun, evalSun));
+    } else if (out.sunrise.length === 0 && prevSun < 0 && curSun >= 0) {
+      out.sunrise = fmtLocalHour(bisectCrossing(prevH, h, prevSun, evalSun));
+    }
+
+    if (out.astroStart.length === 0 && prevAstro >= 0 && curAstro < 0) {
+      out.astroStart = fmtLocalHour(bisectCrossing(prevH, h, prevAstro, evalAstro));
+    } else if (out.astroEnd.length === 0 && prevAstro < 0 && curAstro >= 0) {
+      out.astroEnd = fmtLocalHour(bisectCrossing(prevH, h, prevAstro, evalAstro));
+    }
+
+    if (moonriseH < 0 && prevMoon < 0 && curMoon >= 0) {
+      moonriseH = bisectCrossing(prevH, h, prevMoon, evalMoon);
+      out.moonrise = fmtLocalHour(moonriseH);
+    } else if (moonsetH < 0 && prevMoon >= 0 && curMoon < 0) {
+      moonsetH = bisectCrossing(prevH, h, prevMoon, evalMoon);
+      out.moonset = fmtLocalHour(moonsetH);
+    }
+
+    prevH = h;
+    prevSun = curSun;
+    prevAstro = curAstro;
+    prevMoon = curMoon;
+  }
+
+  // 太阳文案
+  if (out.sunset.length > 0 && out.sunrise.length > 0) {
+    out.sunSummary = '日落 ' + out.sunset + ' · 日出 ' + out.sunrise;
+  } else if (out.sunset.length > 0) {
+    out.sunSummary = '日落 ' + out.sunset;
+  } else if (out.sunrise.length > 0) {
+    out.sunSummary = '日出 ' + out.sunrise;
+  } else {
+    out.sunSummary = evalSun(24.0) >= 0 ? '极昼（太阳不落）' : '极夜（太阳不升）';
+  }
+
+  // 天文夜文案
+  if (out.astroStart.length > 0 && out.astroEnd.length > 0) {
+    out.astroSummary = '天文夜 ' + out.astroStart + ' — ' + out.astroEnd;
+  } else if (evalAstro(24.0) < 0) {
+    out.astroSummary = '整夜天文夜';
+  } else {
+    out.astroSummary = '今夜无天文夜';
+  }
+
+  // 月亮起落文案（按观测夜先后顺序排列，方便直接判断无月时段）
+  if (moonriseH >= 0 && moonsetH >= 0) {
+    out.moonSummary = moonriseH <= moonsetH
+      ? ('月出 ' + out.moonrise + ' · 月落 ' + out.moonset)
+      : ('月落 ' + out.moonset + ' · 月出 ' + out.moonrise);
+  } else if (moonriseH >= 0) {
+    out.moonSummary = '月出 ' + out.moonrise;
+  } else if (moonsetH >= 0) {
+    out.moonSummary = '月落 ' + out.moonset;
+  } else {
+    out.moonSummary = evalMoon(24.0) >= 0 ? '整夜在天上' : '整夜无月';
+  }
+
+  return out;
+}

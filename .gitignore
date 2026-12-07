@@ -25,6 +25,7 @@ signing/
 .agc/
 .build-profile.local.json5.bak
 entry/src/main/ets/core/weather/ApiAuthSecret.local.ets
+docs/analysis/
 
 # 系统
 .DS_Store

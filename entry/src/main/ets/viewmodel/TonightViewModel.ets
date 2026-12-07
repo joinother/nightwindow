@@ -4,6 +4,8 @@ import { scoreFor, windowFor, DEEP_TARGETS, milkyWayScore, milkyWayParts, MwPart
 import { nearestDarkSite, DarkHint } from '../core/data/DarkSites';
 import { WeatherBundle } from '../core/weather/WeatherTypes';
 import { NightTheme, resolveNightTheme } from '../core/astro/AstroTheme';
+import { RiseSetEvents, computeNightRiseSet } from '../core/astro/Astro';
+import { outOfChina } from '../core/geo/Coord';
 
 /** 一天的概览（七天页用） */
 @ObservedV2
@@ -47,6 +49,9 @@ export class TonightViewModel {
   @Trace currentHourly: HourlyWeather[] = [];
   @Trace nightTempNote: string = '';
   @Trace airNote: string = '';
+  @Trace sunRiseSetText: string = '';
+  @Trace astroNightText: string = '';
+  @Trace moonRiseSetText: string = '';
   @Trace theme: NightTheme = new NightTheme();
 
   /** 天气状态：是否拿到真实预报、来源、更新时间、降级原因 */
@@ -286,6 +291,14 @@ export class TonightViewModel {
     this.airNote = this.isAstroOnly ? '' : this.buildAirNote(mwDay);
     this.mwParts = milkyWayParts(mwDay, this.city, this.ymd);
     this.mwScore = this.isAstroOnly ? 0 : this.mwParts.total;
+    const tz: number = !outOfChina(this.city.lat, this.city.lon)
+      ? 8
+      : Math.max(-12, Math.min(12, Math.round(this.city.lon / 15.0)));
+    const rs: RiseSetEvents = computeNightRiseSet(
+      this.ymd[0], this.ymd[1], this.ymd[2], this.city.lat, this.city.lon, tz);
+    this.sunRiseSetText = rs.sunSummary;
+    this.astroNightText = rs.astroSummary;
+    this.moonRiseSetText = rs.moonSummary;
     this.theme = resolveNightTheme(this.ymd, this.result, this.mwScore);
   }
 
