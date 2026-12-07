@@ -26,6 +26,7 @@ signing/
 .build-profile.local.json5.bak
 entry/src/main/ets/core/weather/ApiAuthSecret.local.ets
 docs/analysis/
+docs/今夜星-开发前设计文档*.md
 
 # 系统
 .DS_Store
