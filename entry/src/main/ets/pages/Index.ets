@@ -339,6 +339,8 @@ struct Index {
     const lat: number = this.vm.city.lat;
     const lon: number = this.vm.city.lon;
     const ctx: common.Context = getContext(this) as common.Context;
+    // 切换城市/区域时同步切到该区域 50 km 内近 30 天的独立云量偏差（绝不串用旧城市偏差）
+    this.applyLearnedBias();
 
     try {
       if (!force) {
@@ -439,14 +441,16 @@ struct Index {
   private async applyLearnedBias(): Promise<void> {
     try {
       const ctx: common.Context = getContext(this) as common.Context;
-      const st: FeedbackStats = await FeedbackStore.stats(ctx);
+      const prevBias: number = getCloudBias();
+      const st: FeedbackStats = await FeedbackStore.stats(ctx, this.vm.city.lat, this.vm.city.lon);
       this.fbCount = st.count;
       this.fbBias = st.bias;
       await this.syncFeedbackSlotState();
       setCloudBias(st.bias);
-      if (st.bias !== 0) {
+      if (st.bias !== prevBias) {
         this.vm.refresh();
-        Logger.info('cloud bias applied: ' + st.bias.toFixed(1));
+        if (this.vm.dayOffset === 0) this.pushWidgetSnapshot();
+        Logger.info('cloud bias updated: ' + st.bias.toFixed(1) + ' (' + st.count.toString() + ' nights)');
       }
     } catch (e) {
       console.warn('applyLearnedBias failed');
@@ -475,7 +479,7 @@ struct Index {
       }
       await FeedbackStore.save(ctx, slot.slotKey, val, rawPredicted, this.vm.city.lat, this.vm.city.lon);
       this.fbTodayVal = val;
-      const st: FeedbackStats = await FeedbackStore.stats(ctx);
+      const st: FeedbackStats = await FeedbackStore.stats(ctx, this.vm.city.lat, this.vm.city.lon);
       this.fbCount = st.count;
       this.fbBias = st.bias;
       setCloudBias(st.bias);

@@ -1,5 +1,6 @@
 import { preferences } from '@kit.ArkData';
 import { common } from '@kit.AbilityKit';
+import { distanceKm } from '../core/geo/Coord';
 import { Logger } from './Logger';
 
 /**
@@ -19,8 +20,9 @@ export class FeedbackRecord {
 }
 
 export class FeedbackStats {
-  count: number = 0;
-  bias: number = 0;
+  count: number = 0;   // 近 30 天本区域（50km 内）独立观测夜数（同一晚多时段合并计 1 晚）
+  slots: number = 0;   // 近 30 天本区域实况时段条数
+  bias: number = 0;    // 独立夜数 >= 3 时生效，范围 [-20, +20]
 }
 
 export class NightSlotInfo {
@@ -153,27 +155,72 @@ export class FeedbackStore {
     return all[slotKey] !== undefined;
   }
 
-  /** 统计有效实况样本数与学到的「预报云量偏差」（满 3 次起自动生效，范围 [-20, +20]） */
-  static async stats(ctx: common.Context): Promise<FeedbackStats> {
+  /**
+   * 严谨气象统计：计算当前区域（50 km 内）近 30 天独立观测夜的「预报云量偏差」。
+   *  - 同一晚内的多条 2 小时时段先合并取当晚均值，避免同一天气过程连点 3 次产生伪校准；
+   *  - 仅在独立观测夜 >= 3 晚时生效，范围限幅 [-20, +20]；
+   *  - 换到 50 km 以外的其他城市时自动隔离，绝不串用旧城市偏差。
+   */
+  static async stats(ctx: common.Context, curLat: number = 0, curLon: number = 0): Promise<FeedbackStats> {
     const out: FeedbackStats = new FeedbackStats();
     const all: Record<string, string> = await FeedbackStore.readAll(ctx);
-    let diff: number = 0;
-    let n: number = 0;
+    const cutoffMs: number = Date.now() - 30 * 24 * 60 * 60 * 1000;
+    const hasCurPos: boolean = curLat !== 0 || curLon !== 0;
+
+    // 按日期聚合当晚多时段误差：dateKey -> [diffSum, slotCount]
+    const byNight: Map<string, number[]> = new Map<string, number[]>();
+    let totalSlots: number = 0;
+
     for (const k of Object.keys(all)) {
       const parts: string[] = all[k].split('|');
       const v: number = Number(parts[0]);
       const p: number = parts.length > 1 ? Number(parts[1]) : -1;
+      const ts: number = parts.length > 3 ? Number(parts[3]) : 0;
+      const grid: string = parts.length > 4 ? parts[4] : '';
       if (v < 0 || v > 3 || p < 0) continue;
-      diff += FeedbackStore.OBS_CLOUD[v] - p;
-      n++;
+      // 1. 仅取近 30 天内样本，避免跨季节气候误差残留
+      if (ts > 0 && ts < cutoffMs) continue;
+      // 2. 50 km 区域隔离：仅采用当前地点附近的历史实况
+      if (hasCurPos && grid.length > 0) {
+        const gp: string[] = grid.split(',');
+        if (gp.length === 2) {
+          const gLat: number = Number(gp[0]);
+          const gLon: number = Number(gp[1]);
+          if (Number.isFinite(gLat) && Number.isFinite(gLon)
+            && distanceKm(curLat, curLon, gLat, gLon) > 50) {
+            continue;
+          }
+        }
+      }
+      const hashIdx: number = k.indexOf('#');
+      const dateKey: string = hashIdx > 0 ? k.substring(0, hashIdx) : k;
+      const diffVal: number = FeedbackStore.OBS_CLOUD[v] - p;
+      const acc: number[] | undefined = byNight.get(dateKey);
+      if (acc !== undefined) {
+        acc[0] += diffVal;
+        acc[1] += 1;
+      } else {
+        byNight.set(dateKey, [diffVal, 1]);
+      }
+      totalSlots++;
     }
-    out.count = n;
-    out.bias = n < 3 ? 0 : Math.max(-20, Math.min(20, Math.round(diff / n)));
+
+    out.count = byNight.size;
+    out.slots = totalSlots;
+    if (byNight.size < 3) {
+      out.bias = 0;
+      return out;
+    }
+    let nightMeanSum: number = 0;
+    byNight.forEach((acc: number[]) => {
+      nightMeanSum += acc[0] / acc[1];
+    });
+    out.bias = Math.max(-20, Math.min(20, Math.round(nightMeanSum / byNight.size)));
     return out;
   }
 
-  static async cloudBias(ctx: common.Context): Promise<number> {
-    const s: FeedbackStats = await FeedbackStore.stats(ctx);
+  static async cloudBias(ctx: common.Context, curLat: number = 0, curLon: number = 0): Promise<number> {
+    const s: FeedbackStats = await FeedbackStore.stats(ctx, curLat, curLon);
     return s.bias;
   }
 
