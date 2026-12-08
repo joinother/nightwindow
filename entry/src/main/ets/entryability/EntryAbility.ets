@@ -77,11 +77,13 @@ export default class EntryAbility extends UIAbility {
 
   onForeground(): void {
     AppStorage.setOrCreate('appInForeground', true);
+    this.context.eventHub.emit('nw_foreground');
     Logger.info('EntryAbility onForeground');
   }
 
   onBackground(): void {
     AppStorage.setOrCreate('appInForeground', false);
+    this.context.eventHub.emit('nw_background');
     // 华为功耗标准兜底：无长时任务的应用退后台必须立即释放重力传感器，杜绝后台占用
     try {
       sensor.off(sensor.SensorId.GRAVITY);

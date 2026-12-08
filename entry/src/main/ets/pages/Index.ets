@@ -194,6 +194,8 @@ struct Index {
   private insetsBound: boolean = false;
   private tiltBound: boolean = false;
   private tiltSamples: number = 0;
+  private readonly onAbilityFgCb: () => void = () => { this.handleAppForeground(); };
+  private readonly onAbilityBgCb: () => void = () => { this.handleAppBackground(); };
   private baseGX: number = 0;
   private baseGY: number = 0;
   private hasBase: boolean = false;
@@ -2086,6 +2088,7 @@ struct Index {
     try {
       this.screenRot = display.getDefaultDisplaySync().rotation;
       this.hasBase = false;
+      this.tiltSamples = 0;
       sensor.on(sensor.SensorId.GRAVITY, (d: sensor.GravityResponse) => {
         if (!this.hasBase) {
           this.baseGX = d.x;
@@ -2128,6 +2131,7 @@ struct Index {
         }
       }, { interval: 66000000 });
       this.tiltBound = true;
+      Logger.info('tilt sensor bound rot=' + this.screenRot.toString());
     } catch (e) {
       console.warn('tilt sensor unavailable');
     }
@@ -2135,14 +2139,16 @@ struct Index {
 
   /** 立即释放重力传感器（退后台 / 页面隐藏 / 撤回隐私 / 销毁时必须调用，杜绝后台功耗占用） */
   private unbindTilt(): void {
-    if (!this.tiltBound) return;
+    const wasBound: boolean = this.tiltBound;
+    this.tiltBound = false;
+    this.hasBase = false;
+    if (!wasBound) return;
     try {
       sensor.off(sensor.SensorId.GRAVITY);
+      Logger.info('tilt sensor unbound');
     } catch (e) {
       console.warn('sensor off failed');
     }
-    this.tiltBound = false;
-    this.hasBase = false;
   }
 
   private syncScreenRotation(): void {
@@ -2352,6 +2358,10 @@ struct Index {
     if (this.minuteTimer > 0) clearInterval(this.minuteTimer);
     this.minuteTimer = setInterval(() => { this.tickMinute(); }, 60000);
 
+    // 监听 UIAbility 前后台事件：避免退后台仅触发 onBackground 不触发 onPageHide、或回前台 onPageShow 早于 onForeground 导致传感器失步
+    ctx.eventHub.on('nw_foreground', this.onAbilityFgCb);
+    ctx.eventHub.on('nw_background', this.onAbilityBgCb);
+
     // 接入华为官方隐私管理服务（@kit.AppGalleryKit）：未签署前严禁发起联网、定位与重力传感器监听
     PrivacyService.subscribeStateChange(ctx, (agreed: boolean) => {
       this.onPrivacyStateEvent(agreed);
@@ -2365,22 +2375,38 @@ struct Index {
     }
   }
 
-  onPageShow(): void {
+  private handleAppForeground(): void {
     this.updateClock();
+    this.syncFeedbackSlotState();
     if (this.minuteTimer <= 0) {
       this.minuteTimer = setInterval(() => { this.tickMinute(); }, 60000);
     }
-    const prevLocGranted: boolean = this.permSnap.locationGranted;
-    this.refreshPermissionsAndPrivacy(true);
     if (PrivacyService.isAllowed(this.privacyStatus)) {
       if (!this.privacyServicesStarted) {
         this.startPrivacyGatedServices();
       } else {
-        // 回到前台恢复重力视差监听
         this.bindTilt();
-        if (!prevLocGranted && this.permSnap.locationGranted) {
-          this.autoLocateIfGranted();
-        }
+      }
+    }
+  }
+
+  private handleAppBackground(): void {
+    // 华为功耗标准：退后台/灭屏必须立刻停掉传感器与周期定时器，零后台硬件占用
+    this.unbindTilt();
+    if (this.minuteTimer > 0) { clearInterval(this.minuteTimer); this.minuteTimer = -1; }
+    if (this.idleTimer > 0) { clearTimeout(this.idleTimer); this.idleTimer = -1; }
+    if (this.bgSwapTimer > 0) { clearTimeout(this.bgSwapTimer); this.bgSwapTimer = -1; }
+    // 若有挂起的实况反馈防抖任务，退后台前立即补刷最终值
+    this.flushFeedbackPendingNow();
+  }
+
+  onPageShow(): void {
+    const prevLocGranted: boolean = this.permSnap.locationGranted;
+    this.refreshPermissionsAndPrivacy(true);
+    this.handleAppForeground();
+    if (PrivacyService.isAllowed(this.privacyStatus) && this.privacyServicesStarted) {
+      if (!prevLocGranted && this.permSnap.locationGranted) {
+        this.autoLocateIfGranted();
       }
     }
 
@@ -2401,13 +2427,7 @@ struct Index {
   }
 
   onPageHide(): void {
-    // 华为功耗标准：退后台/灭屏必须立刻停掉传感器与周期定时器，零后台硬件占用
-    this.unbindTilt();
-    if (this.minuteTimer > 0) { clearInterval(this.minuteTimer); this.minuteTimer = -1; }
-    if (this.idleTimer > 0) { clearTimeout(this.idleTimer); this.idleTimer = -1; }
-    if (this.bgSwapTimer > 0) { clearTimeout(this.bgSwapTimer); this.bgSwapTimer = -1; }
-    // 若有挂起的实况反馈防抖任务，退后台前立即补刷最终值
-    this.flushFeedbackPendingNow();
+    this.handleAppBackground();
   }
 
   onBackPress(): boolean {
@@ -2423,6 +2443,13 @@ struct Index {
   }
 
   aboutToDisappear(): void {
+    try {
+      const ctx: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
+      ctx.eventHub.off('nw_foreground', this.onAbilityFgCb);
+      ctx.eventHub.off('nw_background', this.onAbilityBgCb);
+    } catch (e) {
+      // ignore
+    }
     PrivacyService.unsubscribeStateChange();
     FeedbackUploader.cancelScheduled();
     if (this.minuteTimer > 0) { clearInterval(this.minuteTimer); this.minuteTimer = -1; }
