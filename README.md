@@ -1,131 +1,124 @@
 # 今夜星 · Night Window
 
-一个把「今晚适不适合看星星」压缩成一个数字的 HarmonyOS 应用。
+一个把「今晚适不适合看星星」压缩成一个数字的 HarmonyOS 观星气象与暗夜指数应用。
 
-![首屏](docs/screenshot-poster.jpg)
+![首屏](docs/screenshots/portrait-1-poster.jpg)
 
 ## 这是什么
 
-打开就是一张星空照片和一个 0–100 的分数。没有列表、没有地图、没有模式切换——
-先给结论，细节收在 ⓘ 和底部 Dock 里。
+打开就是一张星空海报和一个 `0–100` 的综合观星指数：先给结论与最佳观测窗口，详细拆解、未来七天趋势、观星地图与权限隐私收口在手势纵滑与底部入口里。
 
-```
+```text
 综合分 = 天气分 × 天空分 ÷ 100
 ```
 
-| 分项 | 权重/口径 |
-|---|---|
-| 天气分 | 云量 0.55 · 通透 0.20 · 视宁 0.15 · 露点 0.10，再乘目标高度角对应的大气质量衰减 |
-| 天空分 | Bortle 等级系数 × 月光压制（月相 + 月亮高度 + 与目标角距） |
+| 分项 | 权重与口径 |
+| --- | --- |
+| **天气分** | 云量（含本地 + 区域实况云量偏差校准）、通透度（能见度 / 气溶胶 AQI 修正）、视宁度、露点差与风速，遇降水直接压零 |
+| **天空分** | NASA VIIRS 全球离线光污染栅格（Bortle 1–9）× 月光压制（月相、月高与与目标角距） |
+| **银河指数** | 银河核心高度角、月光、光污染、通透度、云量与降水综合评估 |
 
-白天看不到星星，所以深空观测还要求**天文夜**（太阳高度 < −18°）。
+白天看不到星星，深空观测同时结合**天文夜**（太阳高度 `< −18°`）计算每晚连续可用窗口。
 
-## 当前状态
+---
 
-| 能力 | 状态 |
-|---|---|
-| 天文内核（月相/高度角/大气质量/角距/太阳高度） | ✅ 完成，纯函数、零系统依赖 |
-| 评分模型 | ✅ 完成 |
-| 首屏 / 七天 / 数据 / 我的 | ✅ 完成（状态管理 V2） |
-| 底部 Dock | ✅ 官方 Tabs 玻璃浮岛（沉浸光感）+ 毛玻璃按钮 |
-| 城市切换 / 地图（花瓣地图，夜间样式 + GCJ-02 纠偏） | ✅ 完成 |
-| 两档定位（城市级秒出 + 精确静默更新） | ✅ 完成 |
-| **真实天气数据** | ⚠️ **未接入**，用的是写死的演示数据 |
-| **光污染栅格** | ⚠️ **未接入**，Bortle 来自内置的 10 个站点表 |
+## 核心能力
 
-**请注意**：天气那一列目前是 `viewmodel/TonightViewModel.ets` 里的常量数组，
-分数能算对，但气象输入是假的。接真实数据需要华为 Weather Kit 的开放能力授权。
+| 能力 | 状态 | 说明 |
+| --- | --- | --- |
+| 天文内核（`core/astro`） | ✅ 已完成 | 儒略日、太阳/月球星历、天文暮光、银河核心高度角，纯函数零系统依赖 |
+| 真实气象与 AQI 接入 | ✅ 已完成 | 接入自有气象代理服务（`server/`），支持 24h 逐小时、未来 7 天夜间预报与 AQI，含 HMAC 请求鉴权、ECDSA P-256 响应验签、配额保护与降级缓存 |
+| 全球离线光污染栅格 | ✅ 已完成 | 内置 NASA VIIRS 压缩离线栅格（`ViirsBortle.ets`），毫秒级解码，不依赖联网即可查询任意经纬度 Bortle 等级 |
+| 实况云量校准与群体短临 | ✅ 已完成 | 夜间 `18:00–06:59` 按 2 小时时段分桶记录实况，本地自动学习云量偏差；匿名聚合支持 K-匿名群体短临（`n ≥ 3`）与区域季节偏差基线（`GET /v1/bias`） |
+| 观星地图与暗夜导航 | ✅ 已完成 | 花瓣地图夜间样式 + WGS-84 ⇄ GCJ-02 纠偏 + 实时观星指数热力网格 + 地点搜索 + 暗夜点收藏与外部导航唤起 |
+| 桌面万能卡片 & 窗口提醒 | ✅ 已完成 | `2×2` / `2×4` 桌面服务卡片实时同步，支持写入系统日历观星窗口提醒 |
+| 8 语种国际化 | ✅ 已完成 | 简中、繁中、English、日本語、한국어、Deutsch、Français、Español，跟随系统或手动切换 |
+| 隐私门禁与低功耗合规 | ✅ 已完成 | 接入华为官方隐私管理服务（`@kit.AppGalleryKit`），未同意前零联网/定位/传感器调用；重力视差严格随 `UIAbility` 前后台同步释放，零后台硬件占用 |
+| 多端自适应布局 | ✅ 已完成 | 适配手机竖屏、平板横竖屏、分屏与自由窗口 |
 
-## 构建
+---
 
-需要 DevEco Studio（API 26 SDK，兼容 API 23）。
+## 目录结构
 
-```bash
-# 用 DevEco 打开本目录
-# Project Structure → Signing Configs → 勾选 Automatically generate signature
-# 然后 Run
-```
-
-命令行构建：
-
-```bash
-export DEVECO_HOME="/Applications/DevEco-Studio.app/Contents"
-export DEVECO_SDK_HOME="$DEVECO_HOME/sdk"
-export NODE_HOME="$DEVECO_HOME/tools/node"
-export NODE_PATH="$PWD/node_modules"
-mkdir -p node_modules/@ohos
-ln -sfn "$DEVECO_HOME/tools/hvigor/hvigor" node_modules/@ohos/hvigor
-ln -sfn "$DEVECO_HOME/tools/hvigor/hvigor-ohos-plugin" node_modules/@ohos/hvigor-ohos-plugin
-
-"$NODE_HOME/bin/node" "$DEVECO_HOME/tools/hvigor/hvigor/bin/hvigor.js" \
-  --mode module -p product=default -p buildMode=debug --no-daemon assembleHap
-```
-
-**仓库里没有任何签名材料。**`build-profile.json5` 的 `signingConfigs` 是空数组，
-调试签名由 DevEco 自动生成并写入 `~/.ohos/config`。
-
-## 目录
-
-```
+```text
 entry/src/main/ets/
 ├── core/
-│   ├── astro/Astro.ets        儒略日、月球星历、高度角、大气质量、角距
-│   ├── geo/Coord.ets          WGS-84 ⇄ GCJ-02 坐标转换
-│   ├── score/Score.ets        评分模型、窗口搜索
-│   └── data/                  数据类型、暗夜站点表
-├── viewmodel/                 状态与用例
-├── pages/Index.ets            首屏 / 七天 / 我的 / 数据 / 地图
-├── common/                    日志、反馈本地存储
-└── entryability/
+│   ├── astro/          天文历算（Astro.ets）与主题背景匹配（AstroTheme.ets）
+│   ├── geo/            WGS-84 ⇄ GCJ-02 坐标转换与球面测距
+│   ├── score/          综合/天气/天空/银河评分模型与窗口搜索
+│   ├── weather/        API 鉴权/验签、气象源与本地缓存仓库
+│   ├── map/            NASA VIIRS 离线光污染栅格、指数热力图、地点搜索与导航
+│   └── data/           数据模型与暗夜站点表
+├── viewmodel/          TonightViewModel（状态管理 V2：@ObservedV2 / @Trace）
+├── pages/Index.ets     首屏海报、一镜到底未来七天、花瓣地图、底部 i 详情与权限中心
+├── view/               仪表盘、逐小时云量曲线、月相、动效数字、隐私中心
+├── common/             I18n、实况反馈存储/防抖上报、区域偏差缓存、收藏、卡片、日历提醒
+├── widget/             2×2 与 2×4 桌面万能卡片
+└── entryability/       EntryAbility（前后台生命周期同步）与 EntryFormAbility
+
+server/                 Node.js 气象代理与实况反馈聚合服务（AGPL-3.0，含 34 项单测）
+docs/                   架构设计、反馈治理方案、隐私政策、开发工具链文档
+scripts/                私有镜像同步等辅助脚本
 ```
 
-`core/astro` 不 import 任何 `@ohos.*`，可以脱离 HarmonyOS 单独测试或移植。
+`core/astro` 与 `core/score` 不依赖 `@ohos.*` / `@kit.*`，可脱离 HarmonyOS 独立测试或移植。
 
-页面用 `Navigation` 包住 `Tabs`：`☰` / `◎` 放在 `Navigation.title()` 标题栏里，
-底部 Dock 用 `Tabs` + `BottomTabBarStyle` + `barFloatingStyle`——两处都吃官方的沉浸光感玻璃材质。
-`地图` / `i` 不在生效范围，用 `backgroundBlurStyle` 做同观感毛玻璃。
+---
 
-全部状态使用 **V2**：`@ObservedV2` + `@Trace` 建模、`@ComponentV2` + `@Local` 做 UI 状态、
-`@Computed` 派生。业务状态住在 `TonightViewModel` 里，页面只读不搬。
+## 构建与测试
 
-## 已知问题
+### 客户端（HarmonyOS）
 
-- 天气是演示数据，分数只能反映算法逻辑，不能反映真实夜空
-- 光污染只有 10 个内置站点，城市边缘的 Bortle 会算粗
-- 地图只有"找暗夜地点"一个入口，没有 POI 搜索
-- 图标资源是占位图
+需要 DevEco Studio（目标 API 26，兼容 API 23 / HarmonyOS 6.1.0+）。
+
+```bash
+export DEVECO_SDK_HOME="/Applications/DevEco-Studio.app/Contents/sdk"
+export PATH="/Applications/DevEco-Studio.app/Contents/tools/node/bin:/Applications/DevEco-Studio.app/Contents/tools/hvigor/bin:$PATH"
+
+# 调试构建 HAP（先在 DevEco 自动生成本地调试签名）
+hvigorw assembleHap --mode module -p product=default -p buildMode=debug --no-daemon
+
+# 正式构建签名 APP（需本机配置 release 签名，严禁提交到仓库）
+hvigorw assembleApp --mode project -p product=default -p buildMode=release --no-daemon
+```
+
+> **安全说明**：仓库内 `build-profile.json5` 的 `signingConfigs` 保持空数组，不包含任何 `.p12` / `.p7b` / `.cer`、签名密码或 API 密钥。
+
+### 服务端（`server/`）
+
+需要 Node.js 20+：
+
+```bash
+# 运行全部 34 项单元与 HTTP 契约测试
+node --test server/*.test.js
+```
+
+服务端部署、环境变量与定时任务说明见 [server/README.md](server/README.md)。
+
+---
+
+## 相关文档
+
+- 架构与设计：[docs/DESIGN.md](docs/DESIGN.md)
+- 实况反馈数据治理与演进路线：[docs/FEEDBACK-GOVERNANCE-AND-ROADMAP.md](docs/FEEDBACK-GOVERNANCE-AND-ROADMAP.md)
+- 隐私政策：[docs/PRIVACY-POLICY.md](docs/PRIVACY-POLICY.md)
+- 开发与运维 MCP / Skill 工具链：[docs/DEV-TOOLING-MCP-SKILLS.md](docs/DEV-TOOLING-MCP-SKILLS.md)
+
+---
 
 ## 素材授权
 
-背景图来自 **ESA/Hubble & NASA**，CC BY 4.0，详见 [CREDITS.md](CREDITS.md)。
+背景图来自 **ESA/Hubble & NASA**（CC BY 4.0），详见 [CREDITS.md](CREDITS.md)。
+
+---
 
 ## 许可证
 
-本项目分两部分授权，**都允许商用**，但**改了必须开源**。
+本项目分两部分授权，**允许商用**，但**修改后分发或对外提供服务必须开源**：
 
 | 范围 | 许可证 | 含义 |
-|---|---|---|
-| App（`entry/`、`AppScope/` 等）| [GPL-3.0](LICENSE) | 分发修改版必须公开源码 |
-| 服务端（`server/`）| [AGPL-3.0](server/LICENSE) | 即使只作为网络服务提供，修改后也要公开源码 |
+| --- | --- | --- |
+| 客户端（`entry/`、`AppScope/` 等） | [GPL-3.0](LICENSE) | 分发修改版必须以相同协议公开完整源码 |
+| 服务端（`server/`） | [AGPL-3.0](server/LICENSE) | 对外提供网络服务时，修改后也必须公开源码 |
 
-### 你可以
-
-- 自由使用、修改、分发
-- **商业使用、收费、闭源销售衍生服务**（只要遵守开源义务）
-- 私有修改（不对外分发、不对外提供服务时无需公开）
-
-### 你必须
-
-- 分发衍生作品时，以同样的许可证公开完整源码
-- 显著标注你的修改，并保留原作者署名
-- 服务端若对外提供网络服务，需向使用者提供获取源码的方式
-
-### 为什么服务端用 AGPL
-
-GPL 的触发条件是"分发"。有人改一改服务端代码、部署成收费服务，并没有分发，GPL 管不到。
-AGPL 补上了这个口子：**只要对外提供网络服务，就必须公开修改后的源码**。
-
-### 注意
-
-素材授权独立于代码授权：背景图来自 ESA/Hubble & NASA，采用 CC BY 4.0，
-不受 GPL/AGPL 影响，署名要求见 [CREDITS.md](CREDITS.md)。
+素材授权独立于代码授权（ESA/Hubble & NASA，CC BY 4.0），署名要求见 [CREDITS.md](CREDITS.md)。
