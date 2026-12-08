@@ -22,6 +22,7 @@ const TTL_MS = Number(process.env.NW_TTL_MS || 30 * 60 * 1000);
 const MAX_KEYS = 800;
 const CACHE_FILE = process.env.NW_CACHE_FILE || '/var/lib/nightwindow/wx-cache.json';
 const FEEDBACK_FILE = process.env.NW_FEEDBACK_FILE || '/var/lib/nightwindow/feedback.jsonl';
+const BIAS_FILE = process.env.NW_BIAS_FILE || '/var/lib/nightwindow/regional-bias.json';
 const CACHE_VERSION = 1;
 const TRUSTED_PROXY = parseTrustedProxy(process.env.NW_TRUSTED_PROXY);
 const runUpstream = createUpstreamScheduler();
@@ -676,6 +677,35 @@ function readJsonBody(req, maxBytes) {
  * 隐私边界：不落盘 IP/UA/设备号，仅通过内存日轮换随机盐做同槽去重与合并覆盖，
  * 并维护近 2 小时 0.5° 粗网格周边实况速报（K-匿名 n >= 3）。
  */
+let biasCacheMtime = -1;
+let biasCacheDoc = { ok: true, updatedAt: '', grids: {} };
+
+/**
+ * 阶段 2：读取区域气象模型偏置图谱（GET /v1/bias），按文件 mtime 内存缓存，
+ * 文件尚未生成时安全返回空表，客户端冷启动（本地 < 3 晚）平滑兜底。
+ */
+function handleBias() {
+  try {
+    const st = fs.statSync(BIAS_FILE);
+    if (st.mtimeMs !== biasCacheMtime) {
+      const parsed = JSON.parse(fs.readFileSync(BIAS_FILE, 'utf8'));
+      const grids = (parsed && typeof parsed.grids === 'object' && !Array.isArray(parsed.grids))
+        ? parsed.grids : {};
+      biasCacheDoc = {
+        ok: true,
+        updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : '',
+        grids
+      };
+      biasCacheMtime = st.mtimeMs;
+    }
+    return biasCacheDoc;
+  } catch {
+    biasCacheMtime = -1;
+    biasCacheDoc = { ok: true, updatedAt: '', grids: {} };
+    return biasCacheDoc;
+  }
+}
+
 async function handleFeedback(req, ip) {
   if ((req.method || 'GET').toUpperCase() !== 'POST') {
     throw new Error('method_not_allowed');
@@ -716,6 +746,7 @@ const server = http.createServer(async (req, res) => {
     if (u.pathname === '/v1/grid') return send(200, await handleGrid(u), true);
     if (u.pathname === '/v1/world') return send(200, await handleWorld(), true);
     if (u.pathname === '/v1/week') return send(200, await handleWeek(u), true);
+    if (u.pathname === '/v1/bias') return send(200, handleBias(), true);
     if (u.pathname === '/v1/feedback') return send(200, await handleFeedback(req, ip), true);
     send(404, { ok: false, error: 'not_found' });
   } catch (e) {

@@ -1,5 +1,6 @@
 import { http } from '@kit.NetworkKit';
 import { DayData, HourlyWeather } from '../data/Models';
+import { CrowdNowcast } from './WeatherTypes';
 import { Logger } from '../../common/Logger';
 import { ApiAuth } from './ApiAuth';
 
@@ -30,9 +31,11 @@ export class ApiSource {
   static lastAgeSec: number = 0;
   static lastStale: boolean = false;
   static lastDegraded: string = '';
+  static lastCrowd: CrowdNowcast | null = null;
   static lastWeekAgeSec: number = 0;
   static lastWeekStale: boolean = false;
   static lastWeekDegraded: string = '';
+  static lastWeekCrowd: CrowdNowcast | null = null;
   static lastGridStale: boolean = false;
   static lastGridDegraded: string = '';
   static lastHttpCode: number = 0;
@@ -206,11 +209,31 @@ export class ApiSource {
     return ApiSource.finalizeNight(dateStr, slots);
   }
 
+  /** 解析服务端返回的周边实况聚合字段（严格校验 n >= 3 与 0..3 档位） */
+  private static parseCrowd(raw: Object | undefined): CrowdNowcast | null {
+    if (raw === undefined || raw === null) return null;
+    const o: Record<string, Object> = raw as Record<string, Object>;
+    const n: number = Number(o['n']);
+    const level: number = Number(o['level']);
+    const obsCloud: number = Number(o['obsCloud']);
+    const updatedAt: number = Number(o['updatedAt']);
+    if (!Number.isInteger(n) || n < 3) return null;
+    if (!Number.isInteger(level) || level < 0 || level > 3) return null;
+    if (!Number.isFinite(obsCloud) || obsCloud < 0 || obsCloud > 100) return null;
+    const c: CrowdNowcast = new CrowdNowcast();
+    c.n = n;
+    c.level = level;
+    c.obsCloud = Math.round(obsCloud);
+    c.updatedAt = Number.isFinite(updatedAt) && updatedAt > 0 ? updatedAt : Date.now();
+    return c;
+  }
+
   /** 单点天气 */
   static async wx(lat: number, lon: number): Promise<DayData | null> {
     ApiSource.lastAgeSec = 0;
     ApiSource.lastStale = false;
     ApiSource.lastDegraded = '';
+    ApiSource.lastCrowd = null;
     const j: Record<string, Object> | null =
       await ApiSource.get('/v1/wx?lat=' + lat.toFixed(3) + '&lon=' + lon.toFixed(3) + '&air=1');
     if (j === null) {
@@ -219,6 +242,7 @@ export class ApiSource {
     }
     ApiSource.lastStale = j['stale'] === true;
     ApiSource.lastDegraded = typeof j['degraded'] === 'string' ? (j['degraded'] as string) : '';
+    ApiSource.lastCrowd = ApiSource.parseCrowd(j['crowd']);
     if (j['ok'] !== true) return null;
     const pts: Record<string, Object>[] = j['points'] as Record<string, Object>[];
     if (pts === undefined || pts.length === 0) return null;
@@ -241,6 +265,7 @@ export class ApiSource {
     ApiSource.lastWeekAgeSec = 0;
     ApiSource.lastWeekStale = false;
     ApiSource.lastWeekDegraded = '';
+    ApiSource.lastWeekCrowd = null;
     const j: Record<string, Object> | null =
       await ApiSource.get('/v1/week?lat=' + lat.toFixed(3) + '&lon=' + lon.toFixed(3) + '&air=1');
     const out: DayData[] = [];
@@ -250,6 +275,7 @@ export class ApiSource {
     }
     ApiSource.lastWeekStale = j['stale'] === true;
     ApiSource.lastWeekDegraded = typeof j['degraded'] === 'string' ? (j['degraded'] as string) : '';
+    ApiSource.lastWeekCrowd = ApiSource.parseCrowd(j['crowd']);
     if (j['ok'] !== true) return out;
     const ageRaw: Object | undefined = j['age'];
     ApiSource.lastWeekAgeSec = ageRaw === undefined || ageRaw === null ? 0 : Number(ageRaw);

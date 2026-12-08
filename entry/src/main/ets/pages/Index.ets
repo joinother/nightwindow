@@ -9,8 +9,9 @@ import { LocationStore, SavedLocation } from '../common/LocationStore';
 import { I18n, LangCode, LangOption, LangPref, SUPPORTED_LANGS } from '../common/I18n';
 import { getCloudBias, setCloudBias } from '../core/score/Score';
 import { FeedbackUploader } from '../common/FeedbackUploader';
+import { RegionalBiasStore } from '../common/RegionalBiasStore';
 import { WeatherRepo } from '../core/weather/WeatherRepo';
-import { WeatherBundle } from '../core/weather/WeatherTypes';
+import { CrowdNowcast, WeatherBundle } from '../core/weather/WeatherTypes';
 import { GridPoint, IndexGrid } from '../core/map/IndexGrid';
 import { HeatmapBitmap } from '../core/map/HeatmapBitmap';
 import { ViirsBortle } from '../core/map/ViirsBortle';
@@ -387,7 +388,8 @@ struct Index {
         if (tonight !== null) {
           const b: WeatherBundle = await WeatherRepo.fromWeekTonight(
             ctx, lat, lon, tonight,
-            ApiSource.lastWeekAgeSec, ApiSource.lastWeekStale, ApiSource.lastWeekDegraded);
+            ApiSource.lastWeekAgeSec, ApiSource.lastWeekStale, ApiSource.lastWeekDegraded,
+            ApiSource.lastWeekCrowd);
           if (seq !== this.weatherReqSeq) return;
           this.vm.applyWeather(b);
           this.syncThemeBg(true);
@@ -474,18 +476,46 @@ struct Index {
       const ctx: common.Context = getContext(this) as common.Context;
       const prevBias: number = getCloudBias();
       const st: FeedbackStats = await FeedbackStore.stats(ctx, this.vm.city.lat, this.vm.city.lon);
+      const regBias: number = await RegionalBiasStore.biasAt(ctx, this.vm.city.lat, this.vm.city.lon);
+      const effectiveBias: number = RegionalBiasStore.blendWithLocal(st.count, st.bias, regBias);
       this.fbCount = st.count;
-      this.fbBias = st.bias;
+      this.fbBias = effectiveBias;
       await this.syncFeedbackSlotState();
-      setCloudBias(st.bias);
-      if (st.bias !== prevBias) {
+      setCloudBias(effectiveBias);
+      if (effectiveBias !== prevBias) {
         this.vm.refresh();
         if (this.vm.dayOffset === 0) this.pushWidgetSnapshot();
-        Logger.info('cloud bias updated: ' + st.bias.toFixed(1) + ' (' + st.count.toString() + ' nights)');
+        Logger.info('cloud bias updated: ' + effectiveBias.toFixed(1)
+          + ' (localNights=' + st.count.toString() + ', reg=' + regBias.toString() + ')');
       }
     } catch (e) {
       console.warn('applyLearnedBias failed');
     }
+  }
+
+  /** 阶段 1：构造周边今夜实况速报文案（仅当 n >= 3 且与当前预报存在明显偏差或晴/阴反转时返回非空） */
+  private crowdNowcastText(): string {
+    if (this.vm.dayOffset !== 0 || this.vm.isAstroOnly) return '';
+    const c: CrowdNowcast | null = this.vm.crowdNowcast;
+    if (c === null || c.n < 3) return '';
+    const slot: NightSlotInfo = FeedbackStore.currentNightSlot();
+    let rawPred: number = Math.max(0, Math.min(100, Math.round(this.result.cloudPct - getCloudBias())));
+    if (this.vm.currentHourly.length > slot.hourIdx) {
+      rawPred = Math.max(0, Math.min(100, Math.round(this.vm.currentHourly[slot.hourIdx].cloud)));
+    }
+    const diff: number = c.obsCloud - rawPred;
+    const reversed: boolean = (rawPred >= 55 && c.level <= 1) || (rawPred <= 30 && c.level >= 2);
+    if (Math.abs(diff) < 20 && !reversed) {
+      return '';
+    }
+    const levelLabel: string = I18n.tFor(this.curLang, 'fb_opt_' + c.level.toString());
+    if (diff <= -15) {
+      return I18n.tfFor(this.curLang, 'crowd_nowcast_better', c.n.toString(), levelLabel);
+    }
+    if (diff >= 15) {
+      return I18n.tfFor(this.curLang, 'crowd_nowcast_worse', c.n.toString(), levelLabel);
+    }
+    return I18n.tfFor(this.curLang, 'crowd_nowcast_sync', c.n.toString(), levelLabel);
   }
 
   /** 记录当前夜间 2 小时时段的天空实况（0 无云透亮 / 1 少量薄云 / 2 多云遮挡 / 3 阴天无星），对齐当小时预报云量且同档去重 */
@@ -2171,6 +2201,11 @@ struct Index {
     this.flushFeedback();
     this.loadAllWeather(false);
     this.autoLocateIfGranted();
+    // 每 7 天静默同步一次区域模型偏置表，供冷启动（本地 < 3 晚）平滑兜底
+    const ctx: common.Context = getContext(this) as common.Context;
+    RegionalBiasStore.syncIfStale(ctx).then((updated: boolean) => {
+      if (updated) this.applyLearnedBias();
+    }).catch(() => {});
   }
 
   /** 刷新权限快照与华为官方隐私托管状态 */
@@ -3743,6 +3778,31 @@ struct Index {
         .width('100%')
         .alignItems(VerticalAlign.Center)
         .padding({ bottom: 10 })
+
+        // 阶段 1：周边今夜实况速报（仅当 0.5° 网格近 2 小时独立来源 >= 3 且与预报偏差明显时显示）
+        if (this.crowdNowcastText().length > 0) {
+          Row({ space: 6 }) {
+            Column()
+              .width(5)
+              .height(5)
+              .borderRadius(2.5)
+              .backgroundColor('#7AD7F0')
+            Text(this.crowdNowcastText())
+              .fontSize(11)
+              .fontColor('#D9FFFFFF')
+              .layoutWeight(1)
+              .maxLines(2)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+          }
+          .width('100%')
+          .padding({ left: 10, right: 10, top: 7, bottom: 7 })
+          .margin({ bottom: 10 })
+          .borderRadius(8)
+          .backgroundColor('#14FFFFFF')
+          .borderWidth(0.5)
+          .borderColor('#26FFFFFF')
+          .alignItems(VerticalAlign.Center)
+        }
 
         // §7.1 极简逐时云量曲线 + 最佳窗口带（可点按/滑动查看任意小时）
         if (!this.vm.isAstroOnly && this.vm.currentHourly.length > 1) {

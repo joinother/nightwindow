@@ -2,7 +2,7 @@ import { preferences } from '@kit.ArkData';
 import { common } from '@kit.AbilityKit';
 import { connection } from '@kit.NetworkKit';
 import { DayData, HourlyWeather } from '../data/Models';
-import { WeatherBundle, WeatherSourceKind } from './WeatherTypes';
+import { CrowdNowcast, WeatherBundle, WeatherSourceKind } from './WeatherTypes';
 import { ApiSource } from './ApiSource';
 import { Logger } from '../../common/Logger';
 
@@ -231,7 +231,7 @@ export class WeatherRepo {
 
   /** 将 168h（/v1/week）拆出的今夜数据直接复用为今夜预报，省掉一次 /v1/wx 上游调用 */
   static async fromWeekTonight(ctx: common.Context, lat: number, lon: number, day: DayData,
-    ageSec: number, stale: boolean, degraded: string): Promise<WeatherBundle> {
+    ageSec: number, stale: boolean, degraded: string, crowd: CrowdNowcast | null = null): Promise<WeatherBundle> {
     const k: string = WeatherRepo.key(lat, lon, true);
     const updatedAt: number = Date.now() - Math.max(0, ageSec) * 1000;
     await WeatherRepo.saveCache(ctx, k, day, WeatherSourceKind.QWEATHER, ageSec);
@@ -241,6 +241,7 @@ export class WeatherRepo {
     b.updatedAt = updatedAt;
     b.stale = stale;
     b.degraded = degraded;
+    b.crowd = crowd;
     b.ok = true;
     return b;
   }
@@ -291,6 +292,7 @@ export class WeatherRepo {
       b.updatedAt = updatedAt;
       b.stale = ApiSource.lastStale;
       b.degraded = ApiSource.lastDegraded;
+      b.crowd = ApiSource.lastCrowd;
       b.ok = true;
       return b;
     }

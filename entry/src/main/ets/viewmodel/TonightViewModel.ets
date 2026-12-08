@@ -2,7 +2,7 @@ import { City, DayData, HourlyWeather, ScoreResult, TargetPoint, Window } from '
 import { scoreFor, windowFor, DEEP_TARGETS, milkyWayScore, milkyWayParts, MwParts,
   effectiveLimitMag, moonPhaseName } from '../core/score/Score';
 import { nearestDarkSite, DarkHint } from '../core/data/DarkSites';
-import { WeatherBundle } from '../core/weather/WeatherTypes';
+import { CrowdNowcast, WeatherBundle } from '../core/weather/WeatherTypes';
 import { NightTheme, resolveNightTheme } from '../core/astro/AstroTheme';
 import { RiseSetEvents, computeNightRiseSet } from '../core/astro/Astro';
 import { outOfChina } from '../core/geo/Coord';
@@ -64,6 +64,7 @@ export class TonightViewModel {
   @Trace weatherStale: boolean = false;
   @Trace weatherDegraded: string = '';     // '' | 'quota' | 'offline'
   @Trace weatherAttempted: boolean = false;
+  @Trace crowdNowcast: CrowdNowcast | null = null;
 
   /** 今夜真实天气（拿到后覆盖演示数据） */
   private dayNow: DayData | null = null;
@@ -180,6 +181,7 @@ export class TonightViewModel {
     this.weatherUpdated = b.updatedAt;
     this.weatherStale = b.stale;
     this.weatherDegraded = b.degraded;
+    this.crowdNowcast = b.crowd;
     this.dayNow = b.ok ? b.day : null;
     this.refresh();
   }

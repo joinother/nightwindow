@@ -1,9 +1,9 @@
 # 今夜星（Night Window）实况反馈数据治理与演进设计
 
-> 状态：草案（面向 v1.1 – v1.3）
+> 状态：阶段 0 / 阶段 1 / 阶段 2 / 阶段 3 离线体检均已落地并通过单测与 Release 编译
 > 关联代码：
-> - 客户端：[FeedbackStore.ets](../entry/src/main/ets/common/FeedbackStore.ets)、[FeedbackUploader.ets](../entry/src/main/ets/common/FeedbackUploader.ets)
-> - 服务端：[server/server.js](../server/server.js)（`handleFeedback`、`POST /v1/feedback`）
+> - 客户端：[FeedbackStore.ets](../entry/src/main/ets/common/FeedbackStore.ets)、[FeedbackUploader.ets](../entry/src/main/ets/common/FeedbackUploader.ets)、[RegionalBiasStore.ets](../entry/src/main/ets/common/RegionalBiasStore.ets)
+> - 服务端：[server/feedback.js](../server/feedback.js)、[server/build-regional-bias.js](../server/build-regional-bias.js)、[server/feedback-report.js](../server/feedback-report.js)、[server/server.js](../server/server.js)
 > - 隐私声明：[docs/PRIVACY-POLICY.md](./PRIVACY-POLICY.md)
 
 ---
