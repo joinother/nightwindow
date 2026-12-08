@@ -43,6 +43,7 @@ export struct AnimatedScoreText {
       if (this.prefix.length > 0) {
         Text(this.prefix)
           .fontSize(this.textSize)
+          .maxFontScale(this.textSize >= 48 ? 1.1 : 1.45)
           .fontColor(this.textColor)
           .fontWeight(this.weight)
           .letterSpacing(this.spacing)
@@ -50,6 +51,7 @@ export struct AnimatedScoreText {
       }
       Text(Math.max(0, Math.round(this.value)).toString())
         .fontSize(this.textSize)
+        .maxFontScale(this.textSize >= 48 ? 1.1 : 1.45)
         .fontColor(this.textColor)
         .fontWeight(this.weight)
         .letterSpacing(this.spacing)

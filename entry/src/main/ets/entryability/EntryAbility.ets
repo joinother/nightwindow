@@ -24,7 +24,9 @@ export default class EntryAbility extends UIAbility {
     } catch (e) {
       console.warn('errorManager hook failed');
     }
-    Logger.info('EntryAbility onCreate');
+    Logger.info('EntryAbility onCreate fontSizeScale='
+      + String(this.context.config?.fontSizeScale ?? 1)
+      + ' fontWeightScale=' + String(this.context.config?.fontWeightScale ?? 1));
     I18n.init(this.context);
     AppStorage.setOrCreate('sysLangEpoch', 0);
     AppStorage.setOrCreate('appInForeground', true);
@@ -68,6 +70,9 @@ export default class EntryAbility extends UIAbility {
   }
 
   onConfigurationUpdate(newConfig: Configuration): void {
+    Logger.info('EntryAbility onConfigurationUpdate fontSizeScale='
+      + String(newConfig.fontSizeScale ?? 1)
+      + ' fontWeightScale=' + String(newConfig.fontWeightScale ?? 1));
     const langTag: string = newConfig.language !== undefined ? newConfig.language : '';
     I18n.syncFromSystemTag(langTag);
     const prev: number = AppStorage.get<number>('sysLangEpoch') ?? 0;

@@ -2710,6 +2710,7 @@ struct Index {
           Row() {
             Text('--')
               .fontSize(this.isMini ? 76 : (this.isCompact ? 104 : 132))
+              .maxFontScale(1.1)
               .fontColor('#B3FFFFFF')
               .fontWeight(FontWeight.Lighter)
               .letterSpacing(this.isMini ? -2 : -4)
