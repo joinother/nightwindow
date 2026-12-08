@@ -2900,10 +2900,10 @@ struct Index {
       })
       .onClick(() => { this.openDataSheet('main'); })
 
-      // 右下角版权署名（窄屏/小窗下收进 ⓘ 详情页，避免与底栏「未来七天」重叠）
+      // 右下角版权署名（窄屏/小窗下收进 ⓘ 详情页，避免与底栏「未来七天」重叠；遵循鸿蒙 UX 规范最小 10fp）
       if (!this.isCompact) {
         Text(this.bgCredit[this.bgIndex])
-          .fontSize(9)
+          .fontSize(10)
           .fontColor('#D9D9D9')
           .textAlign(TextAlign.End)
           .maxLines(2)
@@ -3425,7 +3425,7 @@ struct Index {
                       .fontColor('#FFFFFF')
                       .fontWeight(FontWeight.Medium)
                     Text('B' + fp.bortle.toString())
-                      .fontSize(9)
+                      .fontSize(10)
                       .fontColor('#B3FFFFFF')
                   }
                   .padding({ left: 10, right: 10, top: 5, bottom: 5 })
@@ -3483,7 +3483,7 @@ struct Index {
 
               if (!this.isMini && this.gridHint.length > 0) {
                 Text(this.gridHint)
-                  .fontSize(9.5)
+                  .fontSize(10)
                   .fontColor('#CCCCCC')
                   .maxLines(1)
                   .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -3634,9 +3634,9 @@ struct Index {
         .position({ bottom: this.isMini ? 38 : 44, left: 0 })
         .hitTestBehavior(HitTestMode.None)
 
-        // 右下：花瓣地图审图号（避让地图自带右下定位按钮与左下 Logo）
+        // 右下：花瓣地图审图号（避让地图自带右下定位按钮与左下 Logo；最小 10fp 满足 UX 规范）
         Text(this.isMini ? 'GS(2024)1955' : this.tr('map_credit'))
-          .fontSize(this.isMini ? 8 : 9)
+          .fontSize(10)
           .fontColor('#B3FFFFFF')
           .padding({ left: 7, right: 7, top: 3, bottom: 3 })
           .borderRadius(8)
@@ -4357,7 +4357,7 @@ struct Index {
         .height(6)
         .borderRadius(3)
         .backgroundColor(color)
-      Text(label).fontSize(9).fontColor('#CCCCCC').maxLines(1)
+      Text(label).fontSize(10).fontColor('#CCCCCC').maxLines(1)
     }
   }
 

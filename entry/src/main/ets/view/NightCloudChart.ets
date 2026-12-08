@@ -114,7 +114,7 @@ export struct NightCloudChart {
     c.lineWidth = 0.6;
     c.strokeStyle = 'rgba(255,255,255,0.09)';
     c.fillStyle = 'rgba(255,255,255,0.45)';
-    c.font = '9vp sans-serif';
+    c.font = '10vp sans-serif';
     c.textAlign = 'right';
     c.textBaseline = 'middle';
     const levels: number[] = [0, 50, 100];

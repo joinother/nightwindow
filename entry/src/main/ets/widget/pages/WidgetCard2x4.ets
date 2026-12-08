@@ -147,7 +147,7 @@ struct WidgetCard2x4 {
 
           Column({ space: 2 }) {
             Text(this.winLabel)
-              .fontSize(9.5)
+              .fontSize(10)
               .fontColor('#99FFFFFF')
             Text(this.windowText)
               .fontSize(15)

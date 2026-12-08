@@ -184,7 +184,7 @@ struct WidgetCard2x2 {
 
         if (this.sunText.length > 0) {
           Text(this.sunText)
-            .fontSize(9.5)
+            .fontSize(10)
             .fontColor('#A6FFFFFF')
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
