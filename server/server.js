@@ -19,7 +19,7 @@ const PORT = Number(process.env.NW_PORT || 8090);
 const QW_HOST = process.env.QW_HOST || 'mn6hf38tay.re.qweatherapi.com';
 const QW_KEY = process.env.QW_KEY || '';
 const TTL_MS = Number(process.env.NW_TTL_MS || 30 * 60 * 1000);
-const MAX_KEYS = 800;
+const MAX_KEYS = Number(process.env.NW_MAX_KEYS || 1200);
 const CACHE_FILE = process.env.NW_CACHE_FILE || '/var/lib/nightwindow/wx-cache.json';
 const FEEDBACK_FILE = process.env.NW_FEEDBACK_FILE || '/var/lib/nightwindow/feedback.jsonl';
 const BIAS_FILE = process.env.NW_BIAS_FILE || '/var/lib/nightwindow/regional-bias.json';
@@ -72,12 +72,13 @@ const airCache = new Map(); // key -> {ts, air}     空气质量，按 0.5° 格
 const WEEK_TTL = 3 * 60 * 60 * 1000;
 const AIR_TTL = 3 * 60 * 60 * 1000;
 const STALE_MAX_MS = Number(process.env.NW_STALE_MAX_MS || 24 * 60 * 60 * 1000);
-const WEEK_MAX = 60;
-const AIR_MAX = 200;
+const WEEK_MAX = Number(process.env.NW_WEEK_MAX || 400);
+const AIR_MAX = Number(process.env.NW_AIR_MAX || 400);
 const NEG_TTL = 10 * 60 * 1000;
-const negCache = new ExpiringCache(800, NEG_TTL);
+const negCache = new ExpiringCache(1200, NEG_TTL);
 const IP_HOURLY_LIMIT = Number(process.env.NW_IP_HOURLY_LIMIT || 120);
-const allow = createRateLimiter(4096, Date.now, IP_HOURLY_LIMIT);
+const IP_BUCKET_CAP = Number(process.env.NW_IP_BUCKET_CAP || 20000);
+const allow = createRateLimiter(IP_BUCKET_CAP, Date.now, IP_HOURLY_LIMIT);
 
 /** 启动时把上次落盘的缓存读回来（保留 24h 内条目用于限额兜底） */
 function loadCache() {
@@ -110,31 +111,58 @@ function loadCache() {
 }
 
 let saveTimer = null;
+let saveInFlight = false;
+let saveQueued = false;
 
-/** 15 秒合并写盘，避免每次上游返回都碰磁盘 */
+function buildCachePayload() {
+  const items = {};
+  const now = Date.now();
+  for (const [k, v] of cache) {
+    if (now - v.ts < STALE_MAX_MS) items[k] = { ts: v.ts, hours: v.hours };
+  }
+  for (const [k, v] of weekCache) {
+    if (now - v.ts < STALE_MAX_MS) items[k] = { ts: v.ts, hours: v.hours };
+  }
+  for (const [k, v] of airCache) {
+    if (now - v.ts < STALE_MAX_MS) items[k] = { ts: v.ts, air: v.air };
+  }
+  return JSON.stringify({ v: CACHE_VERSION, saved: now, items });
+}
+
+/** 15 秒合并异步写盘，避免缓存规模增大后同步写盘阻塞事件循环 */
 function scheduleSave() {
   if (saveTimer) return;
-  saveTimer = setTimeout(() => { saveTimer = null; saveNow(); }, 15000);
+  saveTimer = setTimeout(() => { saveTimer = null; saveAsync(); }, 15000);
   if (typeof saveTimer.unref === 'function') saveTimer.unref();
 }
 
-/** 原子写：先写 .tmp 再 rename，进程被杀也不会留半个文件（保留 24h 供限额降级兜底） */
+async function saveAsync() {
+  if (saveInFlight) { saveQueued = true; return; }
+  saveInFlight = true;
+  try {
+    const payload = buildCachePayload();
+    const dir = path.dirname(CACHE_FILE);
+    const tmp = CACHE_FILE + '.tmp';
+    await fs.promises.mkdir(dir, { recursive: true });
+    await fs.promises.writeFile(tmp, payload, 'utf8');
+    await fs.promises.rename(tmp, CACHE_FILE);
+  } catch (e) {
+    log('cache save failed', e.message);
+  } finally {
+    saveInFlight = false;
+    if (saveQueued) {
+      saveQueued = false;
+      scheduleSave();
+    }
+  }
+}
+
+/** 原子同步写：供进程退出（SIGTERM/SIGINT）前最后一次落盘 */
 function saveNow() {
   try {
     fs.mkdirSync(path.dirname(CACHE_FILE), { recursive: true });
-    const items = {};
-    const now = Date.now();
-    for (const [k, v] of cache) {
-      if (now - v.ts < STALE_MAX_MS) items[k] = { ts: v.ts, hours: v.hours };
-    }
-    for (const [k, v] of weekCache) {
-      if (now - v.ts < STALE_MAX_MS) items[k] = { ts: v.ts, hours: v.hours };
-    }
-    for (const [k, v] of airCache) {
-      if (now - v.ts < STALE_MAX_MS) items[k] = { ts: v.ts, air: v.air };
-    }
     const tmp = CACHE_FILE + '.tmp';
-    fs.writeFileSync(tmp, JSON.stringify({ v: CACHE_VERSION, saved: now, items }), 'utf8');
+    fs.writeFileSync(tmp, buildCachePayload(), 'utf8');
     fs.renameSync(tmp, CACHE_FILE);
   } catch (e) {
     log('cache save failed', e.message);
@@ -737,7 +765,10 @@ const server = http.createServer(async (req, res) => {
     const u = new URL(req.url, 'http://x');
     if (u.pathname === '/healthz') {
       return send(200, { ok: true, up: process.uptime(),
-        auth: auth.status(), qw: quota.snapshot() });
+        auth: auth.status(),
+        cache: { wx: cache.size, week: weekCache.size, air: airCache.size,
+          caps: { wx: MAX_KEYS, week: WEEK_MAX, air: AIR_MAX, ipBuckets: IP_BUCKET_CAP } },
+        qw: quota.snapshot() });
     }
     const authRes = auth.verifyRequest(req, u.pathname + u.search);
     if (!authRes.ok) return send(401, { ok: false, error: authRes.error });
