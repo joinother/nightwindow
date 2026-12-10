@@ -1,6 +1,9 @@
 import { preferences } from '@kit.ArkData';
 import { common } from '@kit.AbilityKit';
 import { distanceKm } from '../core/geo/Coord';
+import {
+  deviceTzOffsetMin, zonedPartsAt, ZonedParts, shiftYmd, formatYmdKey
+} from '../core/astro/TzUtil';
 import { Logger } from './Logger';
 
 /**
@@ -47,22 +50,19 @@ export class FeedbackStore {
     return (n < 10 ? '0' : '') + n.toString();
   }
 
-  /** 计算当前时刻所属的夜间 2 小时实况桶（18:00–06:59 开放，白天 07:00–17:59 禁用以防白天晴天污染夜间预报） */
-  static currentNightSlot(): NightSlotInfo {
+  /** 计算当前时刻所属的夜间 2 小时实况桶（按目标地当地时区判定 18:00–06:59，白天 07:00–17:59 禁用以防白天污染夜间预报） */
+  static currentNightSlot(tzOffsetMin?: number): NightSlotInfo {
     const out: NightSlotInfo = new NightSlotInfo();
-    const now: Date = new Date();
-    const h: number = now.getHours();
+    const tz: number = tzOffsetMin !== undefined ? tzOffsetMin : deviceTzOffsetMin();
+    const parts: ZonedParts = zonedPartsAt(Date.now(), tz);
+    const h: number = parts.hour;
     const inNight: boolean = h >= 18 || h <= 6;
     out.inNight = inNight;
 
-    const base: Date = new Date(now.getTime());
-    if (h < 8) {
-      base.setDate(base.getDate() - 1);
-    }
-    const y: number = base.getFullYear();
-    const m: number = base.getMonth() + 1;
-    const d: number = base.getDate();
-    out.dateKey = y.toString() + '-' + FeedbackStore.pad2(m) + '-' + FeedbackStore.pad2(d);
+    const base: number[] = h < 8
+      ? shiftYmd([parts.year, parts.month, parts.day], -1)
+      : [parts.year, parts.month, parts.day];
+    out.dateKey = formatYmdKey(base);
 
     let bucket: number = 18;
     let endH: number = 20;

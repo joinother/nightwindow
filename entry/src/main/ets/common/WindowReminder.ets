@@ -2,6 +2,7 @@ import { abilityAccessCtrl, common, PermissionRequestResult, Permissions } from 
 import { calendarManager } from '@kit.CalendarKit';
 import { Window } from '../core/data/Models';
 import { HOURS } from '../core/score/Score';
+import { deviceTzOffsetMin, localWallToEpochMs } from '../core/astro/TzUtil';
 import { Logger } from './Logger';
 import { I18n } from './I18n';
 
@@ -23,19 +24,20 @@ export class WindowReminder {
     'ohos.permission.WRITE_CALENDAR'
   ];
 
-  private static windowTimeRangeMs(ymd: number[], win: Window): number[] {
+  private static windowTimeRangeMs(ymd: number[], win: Window, tzOffsetMin: number): number[] {
     const startH: number = HOURS[Math.max(0, Math.min(HOURS.length - 1, win.start))];
     const endIdx: number = Math.max(win.start, Math.min(HOURS.length - 1, win.end));
     const endH: number = HOURS[endIdx] + 1;
     const startDayOffset: number = startH < 12 ? 1 : 0;
     const endDayOffset: number = (endH % 24) < 12 || endH >= 24 ? 1 : 0;
-    const startDate: Date = new Date(ymd[0], ymd[1] - 1, ymd[2] + startDayOffset, startH % 24, 0, 0, 0);
-    const endDate: Date = new Date(ymd[0], ymd[1] - 1, ymd[2] + endDayOffset, endH % 24, 0, 0, 0);
-    let endMs: number = endDate.getTime();
-    if (endMs <= startDate.getTime()) {
-      endMs = startDate.getTime() + 60 * 60 * 1000;
+    const startMs: number = localWallToEpochMs(
+      ymd[0], ymd[1], ymd[2] + startDayOffset, startH % 24, 0, tzOffsetMin);
+    let endMs: number = localWallToEpochMs(
+      ymd[0], ymd[1], ymd[2] + endDayOffset, endH % 24, 0, tzOffsetMin);
+    if (endMs <= startMs) {
+      endMs = startMs + 60 * 60 * 1000;
     }
-    return [startDate.getTime(), endMs];
+    return [startMs, endMs];
   }
 
   static async addWindowReminder(
@@ -48,7 +50,8 @@ export class WindowReminder {
     targetName: string,
     bortle: number,
     sunNote: string,
-    astroNote: string
+    astroNote: string,
+    tzOffsetMin?: number
   ): Promise<ReminderOutcome> {
     const out: ReminderOutcome = new ReminderOutcome();
     try {
@@ -66,7 +69,8 @@ export class WindowReminder {
       const mgr: calendarManager.CalendarManager = calendarManager.getCalendarManager(ctx);
       const cal: calendarManager.Calendar = await mgr.getCalendar();
 
-      const range: number[] = WindowReminder.windowTimeRangeMs(ymd, win);
+      const tzMin: number = tzOffsetMin !== undefined ? tzOffsetMin : deviceTzOffsetMin();
+      const range: number[] = WindowReminder.windowTimeRangeMs(ymd, win, tzMin);
       const startMs: number = range[0];
       const endMs: number = range[1];
       const title: string = I18n.tf('cal_title', cityName);

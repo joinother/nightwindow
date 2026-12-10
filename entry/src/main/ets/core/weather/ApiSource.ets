@@ -3,6 +3,7 @@ import { DayData, HourlyWeather } from '../data/Models';
 import { CrowdNowcast } from './WeatherTypes';
 import { Logger } from '../../common/Logger';
 import { ApiAuth } from './ApiAuth';
+import { TZ_UNKNOWN, parseIsoOffsetMin, shiftYmd, formatYmdKey } from '../astro/TzUtil';
 
 /** 网格里的一个点 */
 export class ApiGridPoint {
@@ -125,7 +126,11 @@ export class ApiSource {
   }
 
   /** 将稀疏的 13 个夜间槽位用最近邻补齐，保证下标严格对应 18:00..06:00 */
-  private static finalizeNight(dateStr: string, slots: (HourlyWeather | null)[]): DayData {
+  private static finalizeNight(
+    dateStr: string,
+    slots: (HourlyWeather | null)[],
+    tzOffsetMin: number = TZ_UNKNOWN
+  ): DayData {
     const out: HourlyWeather[] = [];
     for (let i = 0; i < 13; i++) {
       let hit: HourlyWeather | null = slots[i];
@@ -140,6 +145,7 @@ export class ApiSource {
     const d: DayData = new DayData();
     d.date = dateStr;
     d.hourly = out;
+    d.tzOffsetMin = tzOffsetMin;
     let humSum: number = 0;
     let windSum: number = 0;
     for (const h of out) { humSum += h.humidity; windSum += h.windSpeed; }
@@ -186,11 +192,15 @@ export class ApiSource {
   private static toDay(hours: Record<string, Object>[]): DayData {
     const slots: (HourlyWeather | null)[] = new Array<HourlyWeather | null>(13).fill(null);
     let dateStr: string = hours.length > 0 ? ((hours[0]['t'] as string) ?? '').substring(0, 10) : '';
+    let tzOffsetMin: number = TZ_UNKNOWN;
     let matched: number = 0;
 
     for (let i = 0; i < hours.length; i++) {
       const o: Record<string, Object> = hours[i];
       const t: string = (o['t'] as string) ?? '';
+      if (tzOffsetMin === TZ_UNKNOWN && t.length >= 16) {
+        tzOffsetMin = parseIsoOffsetMin(t);
+      }
       if (t.length < 13) continue;
       const hh: number = Number(t.substring(11, 13));
       const slot: number = ApiSource.nightSlot(hh);
@@ -206,7 +216,7 @@ export class ApiSource {
         slots[i] = ApiSource.parseHour(hours[i], i);
       }
     }
-    return ApiSource.finalizeNight(dateStr, slots);
+    return ApiSource.finalizeNight(dateStr, slots, tzOffsetMin);
   }
 
   /** 解析服务端返回的周边实况聚合字段（严格校验 n >= 3 与 0..3 档位） */
@@ -284,26 +294,36 @@ export class ApiSource {
 
     const byDate: Map<string, (HourlyWeather | null)[]> = new Map();
     const counts: Map<string, number> = new Map();
+    const tzByDate: Map<string, number> = new Map();
+    let fallbackTzMin: number = TZ_UNKNOWN;
     for (const o of hours) {
       const t: string = (o['t'] as string) ?? '';
+      const parsedTz: number = t.length >= 16 ? parseIsoOffsetMin(t) : TZ_UNKNOWN;
+      if (fallbackTzMin === TZ_UNKNOWN && parsedTz !== TZ_UNKNOWN) {
+        fallbackTzMin = parsedTz;
+      }
       if (t.length < 13) continue;
       const hh: number = Number(t.substring(11, 13));
       const slot: number = ApiSource.nightSlot(hh);
       if (slot < 0) continue;                   // 白天不属于任何一个观测夜
       let dateStr: string = t.substring(0, 10);
-      if (hh <= 6) {
-        // 凌晨归到前一天
-        const d: Date = new Date(dateStr + 'T00:00:00');
-        d.setDate(d.getDate() - 1);
-        dateStr = d.getFullYear().toString() + '-'
-          + (d.getMonth() + 1).toString().padStart(2, '0') + '-'
-          + d.getDate().toString().padStart(2, '0');
+      if (hh <= 6 && dateStr.length === 10) {
+        // 凌晨归到前一天（用纯 UTC 日历减 1 天，免疫本机夏令时跳变）
+        const y: number = Number(dateStr.substring(0, 4));
+        const m: number = Number(dateStr.substring(5, 7));
+        const d: number = Number(dateStr.substring(8, 10));
+        if (Number.isFinite(y) && Number.isFinite(m) && Number.isFinite(d)) {
+          dateStr = formatYmdKey(shiftYmd([y, m, d], -1));
+        }
       }
       let slots: (HourlyWeather | null)[] | undefined = byDate.get(dateStr);
       if (slots === undefined) {
         slots = new Array<HourlyWeather | null>(13).fill(null);
         byDate.set(dateStr, slots);
         counts.set(dateStr, 0);
+      }
+      if (parsedTz !== TZ_UNKNOWN && !tzByDate.has(dateStr)) {
+        tzByDate.set(dateStr, parsedTz);
       }
       if (slots[slot] === null) {
         slots[slot] = ApiSource.parseHour(o, slot);
@@ -315,7 +335,8 @@ export class ApiSource {
       const cnt: number = counts.get(dateStr) ?? 0;
       if (cnt < 3) continue;
       const slots: (HourlyWeather | null)[] = byDate.get(dateStr) as (HourlyWeather | null)[];
-      out.push(ApiSource.finalizeNight(dateStr, slots));
+      const dayTz: number = tzByDate.has(dateStr) ? (tzByDate.get(dateStr) as number) : fallbackTzMin;
+      out.push(ApiSource.finalizeNight(dateStr, slots, dayTz));
     }
     out.sort((a: DayData, b: DayData) => a.date < b.date ? -1 : 1);
     const airObj: Object | undefined = j['air'];

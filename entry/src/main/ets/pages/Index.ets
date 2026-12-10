@@ -33,6 +33,7 @@ import { MapComponent, mapCommon, map } from '@kit.MapKit';
 import { image } from '@kit.ImageKit';
 import { BusinessError, Callback } from '@kit.BasicServicesKit';
 import { wgs84ToGcj02, gcj02ToWgs84, LatLon, distanceKm } from '../core/geo/Coord';
+import { deviceTzOffsetMin, formatClockAt, formatUtcTag } from '../core/astro/TzUtil';
 import { geoLocationManager } from '@kit.LocationKit';
 import { abilityAccessCtrl, Permissions } from '@kit.AbilityKit';
 
@@ -352,7 +353,8 @@ struct Index {
     const lat: number = this.vm.city.lat;
     const lon: number = this.vm.city.lon;
     const ctx: common.Context = getContext(this) as common.Context;
-    // 切换城市/区域时同步切到该区域 50 km 内近 30 天的独立云量偏差（绝不串用旧城市偏差）
+    // 切换城市/区域时同步切到该区域 50 km 内近 30 天的独立云量偏差（绝不串用旧城市偏差），并即时对齐目的地时钟
+    this.updateClock();
     this.applyLearnedBias();
 
     try {
@@ -361,6 +363,8 @@ struct Index {
         if (seq !== this.weatherReqSeq) return;
         if (fast !== null) {
           this.vm.applyWeather(fast);
+          this.updateClock();
+          this.syncFeedbackSlotState();
           this.syncThemeBg(true);
         }
       }
@@ -370,6 +374,8 @@ struct Index {
         const off: WeatherBundle = await WeatherRepo.load(ctx, lat, lon, false);
         if (seq !== this.weatherReqSeq) return;
         this.vm.applyWeather(off);
+        this.updateClock();
+        this.syncFeedbackSlotState();
         this.syncThemeBg(true);
         Logger.info('weather(offline): ok=' + off.ok + ' stale=' + off.stale);
         return;
@@ -379,7 +385,9 @@ struct Index {
       if (seq !== this.weatherReqSeq) return;
       if (days.length > 0) {
         this.vm.setWeek(days);
-        const todayStr: string = TonightViewModel.todayKey();
+        this.updateClock();
+        this.syncFeedbackSlotState();
+        const todayStr: string = this.vm.todayKey();
         let tonight: DayData | null = null;
         for (const d of days) {
           if (d.date === todayStr) {
@@ -394,6 +402,8 @@ struct Index {
             ApiSource.lastWeekCrowd);
           if (seq !== this.weatherReqSeq) return;
           this.vm.applyWeather(b);
+          this.updateClock();
+          this.syncFeedbackSlotState();
           this.syncThemeBg(true);
           Logger.info('weather(168h): ok=true stale=' + b.stale + ' degraded=' + b.degraded);
           return;
@@ -408,6 +418,8 @@ struct Index {
           cached.stale = true;
           cached.degraded = ApiSource.lastWeekDegraded;
           this.vm.applyWeather(cached);
+          this.updateClock();
+          this.syncFeedbackSlotState();
           this.syncThemeBg(true);
           return;
         }
@@ -415,6 +427,8 @@ struct Index {
         none.ok = false;
         none.degraded = ApiSource.lastWeekDegraded;
         this.vm.applyWeather(none);
+        this.updateClock();
+        this.syncFeedbackSlotState();
         this.syncThemeBg(true);
         return;
       }
@@ -423,6 +437,8 @@ struct Index {
       const b: WeatherBundle = await WeatherRepo.load(ctx, lat, lon, force);
       if (seq !== this.weatherReqSeq) return;
       this.vm.applyWeather(b);
+      this.updateClock();
+      this.syncFeedbackSlotState();
       this.syncThemeBg(true);
       Logger.info('weather(wx): ok=' + b.ok + ' source=' + b.source
         + ' stale=' + b.stale + ' degraded=' + b.degraded);
@@ -464,7 +480,7 @@ struct Index {
   private async syncFeedbackSlotState(): Promise<void> {
     try {
       const ctx: common.Context = getContext(this) as common.Context;
-      const slot: NightSlotInfo = FeedbackStore.currentNightSlot();
+      const slot: NightSlotInfo = FeedbackStore.currentNightSlot(this.vm.tzOffsetMin);
       this.fbInNight = slot.inNight;
       this.fbSlotLabel = slot.slotLabel;
       this.fbTodayVal = slot.inNight ? await FeedbackStore.get(ctx, slot.slotKey) : -1;
@@ -500,7 +516,7 @@ struct Index {
     if (this.vm.dayOffset !== 0 || this.vm.isAstroOnly) return '';
     const c: CrowdNowcast | null = this.vm.crowdNowcast;
     if (c === null || c.n < 3) return '';
-    const slot: NightSlotInfo = FeedbackStore.currentNightSlot();
+    const slot: NightSlotInfo = FeedbackStore.currentNightSlot(this.vm.tzOffsetMin);
     let rawPred: number = Math.max(0, Math.min(100, Math.round(this.result.cloudPct - getCloudBias())));
     if (this.vm.currentHourly.length > slot.hourIdx) {
       rawPred = Math.max(0, Math.min(100, Math.round(this.vm.currentHourly[slot.hourIdx].cloud)));
@@ -523,7 +539,7 @@ struct Index {
   /** 记录当前夜间 2 小时时段的天空实况（0 无云透亮 / 1 少量薄云 / 2 多云遮挡 / 3 阴天无星），对齐当小时预报云量且同档去重 */
   private async recordTonightFeedback(val: number): Promise<void> {
     try {
-      const slot: NightSlotInfo = FeedbackStore.currentNightSlot();
+      const slot: NightSlotInfo = FeedbackStore.currentNightSlot(this.vm.tzOffsetMin);
       this.fbInNight = slot.inNight;
       this.fbSlotLabel = slot.slotLabel;
       if (!slot.inNight) {
@@ -638,7 +654,8 @@ struct Index {
       this.result.targetName,
       this.result.bortle,
       this.vm.sunRiseSetText,
-      this.vm.astroNightText
+      this.vm.astroNightText,
+      this.vm.tzOffsetMin
     );
     this.showHint(res.message);
   }
@@ -1396,8 +1413,8 @@ struct Index {
         moonText: moonBrief + ' · ' + this.result.targetName,
         shortMeta: shortMeta,
         bgIndex: this.vm.theme.bgIndex,
-        dateKey: TonightViewModel.todayKey(),
-        updatedClock: this.clock.length > 0 ? this.clock : WidgetStore.nowClock(),
+        dateKey: this.vm.todayKey(),
+        updatedClock: formatClockAt(this.vm.tzOffsetMin),
         astroOnly: astroOnly,
         wet: this.result.wet,
         hasWindow: this.result.window !== null && !this.result.wet,
@@ -1405,7 +1422,8 @@ struct Index {
         cloudPct: this.result.cloudPct,
         moonAge: this.result.moonAge,
         moonIllum: this.result.moonIllum,
-        rawTarget: this.result.rawTargetName
+        rawTarget: this.result.rawTargetName,
+        tzOffsetMin: this.vm.tzOffsetMin
       };
       WidgetStore.syncFromApp(ctx, snap);
     } catch (e) {
@@ -2065,9 +2083,8 @@ struct Index {
   private tickMinute(): void {
     this.updateClock();
     this.syncFeedbackSlotState();
-    if (TonightViewModel.syncToday()) {
+    if (this.vm.syncToday()) {
       console.info('NightWindow date rolled over, refreshing');
-      this.vm.dateEpoch = this.vm.dateEpoch + 1;
       this.vm.refresh();
       this.syncThemeBg(true);
       this.loadAllWeather(true);
@@ -2075,10 +2092,9 @@ struct Index {
   }
 
   private updateClock(): void {
-    const d: Date = new Date();
-    const h: number = d.getHours();
-    const m: number = d.getMinutes();
-    this.clock = (h < 10 ? '0' : '') + h.toString() + ':' + (m < 10 ? '0' : '') + m.toString();
+    const tz: number = this.vm.tzOffsetMin;
+    const hhmm: string = formatClockAt(tz);
+    this.clock = tz !== deviceTzOffsetMin() ? (hhmm + ' · ' + formatUtcTag(tz)) : hhmm;
   }
 
   /** 重力感应：机身倾斜映射成 -1..1，驱动背景景深视差（仅前台启用 + 静止死区节流降功耗） */

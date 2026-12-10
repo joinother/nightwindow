@@ -6,7 +6,9 @@ import { computeNightRiseSet, julianDay, moonEq, MoonState, RiseSetEvents } from
 import { resolveNightTheme } from '../core/astro/AstroTheme';
 import { ScoreResult } from '../core/data/Models';
 import { moonPhaseName } from '../core/score/Score';
-import { outOfChina } from '../core/geo/Coord';
+import {
+  resolveTzOffsetMin, nightBaseYmd, formatYmdKey, formatClockAt
+} from '../core/astro/TzUtil';
 import { I18n } from './I18n';
 
 /** 桌面万能卡片渲染快照（EntryAbility 与 EntryFormAbility 共享；含语言无关原始字段，任意时刻均可按当前语言重译全部文案） */
@@ -39,6 +41,7 @@ export interface WidgetSnapshot {
   moonAge?: number;
   moonIllum?: number;
   rawTarget?: string;
+  tzOffsetMin?: number;
 }
 
 export class WidgetStore {
@@ -57,20 +60,24 @@ export class WidgetStore {
     return preferences.getPreferencesSync(ctx, { name: storeName });
   }
 
-  /** 与主程序一致的「今夜」观测基准日（凌晨 0–8 点归属前一晚） */
-  static todayYmd(): number[] {
+  /** 与主程序一致的「今夜」观测基准日（凌晨 0–8 点归属前一晚；支持按目标地时区计算） */
+  static todayYmd(tzOffsetMin?: number): number[] {
+    if (tzOffsetMin !== undefined) {
+      return nightBaseYmd(tzOffsetMin);
+    }
     const d: Date = new Date();
     if (d.getHours() < 8) d.setDate(d.getDate() - 1);
     return [d.getFullYear(), d.getMonth() + 1, d.getDate()];
   }
 
   static dateKeyOf(ymd: number[]): string {
-    return ymd[0].toString() + '-'
-      + (ymd[1] < 10 ? '0' : '') + ymd[1].toString() + '-'
-      + (ymd[2] < 10 ? '0' : '') + ymd[2].toString();
+    return formatYmdKey(ymd);
   }
 
-  static nowClock(): string {
+  static nowClock(tzOffsetMin?: number): string {
+    if (tzOffsetMin !== undefined) {
+      return formatClockAt(tzOffsetMin);
+    }
     const d: Date = new Date();
     const h: number = d.getHours();
     const m: number = d.getMinutes();
@@ -151,10 +158,9 @@ export class WidgetStore {
     snap.city = I18n.cityName(WidgetStore.cleanCityName(baseCity));
     snap.shortCity = WidgetStore.makeShortCity(snap.city);
 
-    const ymd: number[] = WidgetStore.todayYmd();
-    const tz: number = !outOfChina(snap.lat, snap.lon)
-      ? 8
-      : Math.max(-12, Math.min(12, Math.round(snap.lon / 15.0)));
+    const tzMin: number = resolveTzOffsetMin(snap.lat, snap.lon, snap.tzOffsetMin);
+    const tz: number = tzMin / 60.0;
+    const ymd: number[] = WidgetStore.todayYmd(tzMin);
     const rs: RiseSetEvents = computeNightRiseSet(ymd[0], ymd[1], ymd[2], snap.lat, snap.lon, tz);
     snap.sunText = rs.sunSummary;
     snap.astroText = rs.astroSummary;
@@ -228,11 +234,10 @@ export class WidgetStore {
       snap.mwVal = -1;
     }
 
-    const ymd: number[] = WidgetStore.todayYmd();
+    const tzMin: number = resolveTzOffsetMin(snap.lat, snap.lon, snap.tzOffsetMin);
+    const tz: number = tzMin / 60.0;
+    const ymd: number[] = WidgetStore.todayYmd(tzMin);
     const todayKey: string = WidgetStore.dateKeyOf(ymd);
-    const tz: number = !outOfChina(snap.lat, snap.lon)
-      ? 8
-      : Math.max(-12, Math.min(12, Math.round(snap.lon / 15.0)));
 
     // 跨到新一晚时诚实更新月相并按当天节气/天象/日期自动切换背景图，绝不拿昨夜分数冒充今夜
     if (snap.dateKey !== todayKey) {

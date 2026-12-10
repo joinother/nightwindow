@@ -2,6 +2,7 @@ import { preferences } from '@kit.ArkData';
 import { common } from '@kit.AbilityKit';
 import { connection } from '@kit.NetworkKit';
 import { DayData, HourlyWeather } from '../data/Models';
+import { TZ_UNKNOWN } from '../astro/TzUtil';
 import { CrowdNowcast, WeatherBundle, WeatherSourceKind } from './WeatherTypes';
 import { ApiSource } from './ApiSource';
 import { Logger } from '../../common/Logger';
@@ -112,7 +113,8 @@ export class WeatherRepo {
     }
     const head: string[] = [
       d.date, d.transp.toString(), d.seeing.toString(), d.aod.toString(),
-      d.aqi.toString(), d.pm25.toString(), d.pm10.toString(), d.airCat
+      d.aqi.toString(), d.pm25.toString(), d.pm10.toString(), d.airCat,
+      d.tzOffsetMin.toString()
     ];
     return JSON.stringify({ 'head': head, 'rows': arr });
   }
@@ -130,6 +132,7 @@ export class WeatherRepo {
     d.pm25 = head.length > 5 ? Number(head[5]) : -1;
     d.pm10 = head.length > 6 ? Number(head[6]) : -1;
     d.airCat = head.length > 7 ? head[7] : '';
+    d.tzOffsetMin = head.length > 8 ? Number(head[8]) : TZ_UNKNOWN;
     for (const r of rows) {
       const f: string[] = r.split(',');
       const h: HourlyWeather = new HourlyWeather();

@@ -4,7 +4,7 @@
  */
 import { City, DayData, HourlyWeather, TargetPoint, Window, ScoreResult } from '../data/Models';
 import { airmass, altOf, moonEq, moonAlt, angSep, sunAlt, MoonState } from '../astro/Astro';
-import { outOfChina } from '../geo/Coord';
+import { resolveTzOffsetMin } from '../astro/TzUtil';
 import { I18n } from '../../common/I18n';
 
 /** 全球深空候选目标（兼顾北半球与南半球） */
@@ -17,10 +17,9 @@ export const DEEP_TARGETS: TargetPoint[] = [
   new TargetPoint('船底座星云', 10.751, -59.87, 'deep')
 ];
 
-/** 当地近似时区偏移（小时）：中国境内统一 UTC+8，境外按经度推算太阳时区 */
-function tzHoursFor(lat: number, lon: number): number {
-  if (!outOfChina(lat, lon)) return 8;
-  return Math.max(-12, Math.min(12, Math.round(lon / 15.0)));
+/** 目的地精确时区偏移（小时）：优先取和风真实法定/夏令时偏移，离线回退境内 UTC+8 / 境外经度推算 */
+function tzHoursFor(lat: number, lon: number, parsedOffsetMin?: number): number {
+  return resolveTzOffsetMin(lat, lon, parsedOffsetMin) / 60.0;
 }
 
 export const PLANET_SATURN: TargetPoint = new TargetPoint('土星', 23.00, -6.00, 'planet');
@@ -59,7 +58,7 @@ export function windowFor(day: DayData, city: City, target: TargetPoint, ymd: nu
   for (let i = 0; i < HOURS.length; i++) {
     const hh: number = HOURS[i];
     const dd: number = hh < 12 ? ymd[2] + 1 : ymd[2];
-    const jd: number = julianDayLocal(ymd[0], ymd[1], dd, hh - tzHoursFor(city.lat, city.lon));
+    const jd: number = julianDayLocal(ymd[0], ymd[1], dd, hh - tzHoursFor(city.lat, city.lon, day.tzOffsetMin));
 
     let alt: number = 0;
     if (target.kind === 'moon') {
@@ -188,7 +187,7 @@ export function scoreFor(day: DayData, city: City, target: TargetPoint, win: Win
   const midIdx: number = win === null ? 6 : Math.floor((win.start + win.end) / 2);
   const hh: number = HOURS[midIdx];
   const dd: number = hh < 12 ? ymd[2] + 1 : ymd[2];
-  const jd: number = julianDayLocal(ymd[0], ymd[1], dd, hh - tzHoursFor(city.lat, city.lon));
+  const jd: number = julianDayLocal(ymd[0], ymd[1], dd, hh - tzHoursFor(city.lat, city.lon, day.tzOffsetMin));
 
   const alt: number = target.kind === 'moon' ? moonAlt(jd, city.lat, city.lon)
     : altOf(target.ra, target.dec, jd, city.lat, city.lon);
@@ -381,7 +380,7 @@ export function milkyWayParts(day: DayData, city: City, ymd: number[]): MwParts 
   for (let i = 0; i < HOURS.length; i++) {
     const hh: number = HOURS[i];
     const dd: number = hh < 12 ? ymd[2] + 1 : ymd[2];
-    const jd: number = julianDayLocal(ymd[0], ymd[1], dd, hh - tzHoursFor(city.lat, city.lon));
+    const jd: number = julianDayLocal(ymd[0], ymd[1], dd, hh - tzHoursFor(city.lat, city.lon, day.tzOffsetMin));
     if (sunAlt(jd, city.lat, city.lon) > -18) continue;
     nightIndices.push(i);
 

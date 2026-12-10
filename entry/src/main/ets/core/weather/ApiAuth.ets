@@ -1,4 +1,5 @@
 import { cryptoFramework } from '@kit.CryptoArchitectureKit';
+import { bundleManager } from '@kit.AbilityKit';
 import { buffer, util } from '@kit.ArkTS';
 import { NW_REQ_SECRET, NW_SERVER_PUB_PEM } from './ApiAuthSecret.local';
 import { Logger } from '../../common/Logger';
@@ -14,6 +15,24 @@ export class ApiAuth {
   private static symKey: cryptoFramework.SymKey | null = null;
   private static pubKey: cryptoFramework.PubKey | null = null;
   private static b64: util.Base64Helper = new util.Base64Helper();
+  private static cachedUa: string = '';
+
+  /** 极简无指纹 User-Agent（仅应用名、版本号与平台，不含机型/系统细分版本/任何设备标识） */
+  static userAgent(): string {
+    if (ApiAuth.cachedUa.length > 0) return ApiAuth.cachedUa;
+    let ver: string = '1.0.0';
+    try {
+      const info: bundleManager.BundleInfo = bundleManager.getBundleInfoForSelfSync(
+        bundleManager.BundleFlag.GET_BUNDLE_INFO_DEFAULT);
+      if (info.versionName && info.versionName.length > 0) {
+        ver = info.versionName;
+      }
+    } catch (e) {
+      // 兜底使用默认版本号
+    }
+    ApiAuth.cachedUa = 'NightWindow/' + ver + ' (HarmonyOS)';
+    return ApiAuth.cachedUa;
+  }
 
   private static utf8Bytes(text: string): Uint8Array {
     return new Uint8Array(buffer.from(text, 'utf-8').buffer);
@@ -49,7 +68,8 @@ export class ApiAuth {
   /** 生成带防篡改/防重放签名的请求头 */
   static buildHeaders(method: string, pathAndQuery: string): Record<string, string> {
     const headers: Record<string, string> = {
-      'Accept-Encoding': 'identity'
+      'Accept-Encoding': 'identity',
+      'User-Agent': ApiAuth.userAgent()
     };
     try {
       const key: cryptoFramework.SymKey | null = ApiAuth.getSymKey();

@@ -51,6 +51,7 @@ export class DayData {
   @Trace pm25: number = -1;          // PM2.5 μg/m³
   @Trace pm10: number = -1;          // PM10 μg/m³
   @Trace airCat: string = '';        // 优 / 良 / 轻度污染 等
+  @Trace tzOffsetMin: number = 9999; // 目的地真实时区偏移（分钟，9999=未知，回退离线推算）
 }
 
 /** 观测目标 */

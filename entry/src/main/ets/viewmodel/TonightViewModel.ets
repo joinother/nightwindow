@@ -5,7 +5,9 @@ import { nearestDarkSite, DarkHint } from '../core/data/DarkSites';
 import { CrowdNowcast, WeatherBundle } from '../core/weather/WeatherTypes';
 import { NightTheme, resolveNightTheme } from '../core/astro/AstroTheme';
 import { RiseSetEvents, computeNightRiseSet } from '../core/astro/Astro';
-import { outOfChina } from '../core/geo/Coord';
+import {
+  TZ_UNKNOWN, resolveTzOffsetMin, nightBaseYmd, shiftYmd, weekdayOfYmd, formatYmdKey
+} from '../core/astro/TzUtil';
 import { I18n } from '../common/I18n';
 
 /** 一天的概览（七天页用） */
@@ -70,27 +72,46 @@ export class TonightViewModel {
   private dayNow: DayData | null = null;
   private weekData: DayData[] = [];
   @Trace weekLoaded: boolean = false;
+  /** 目标城市当前有效时区偏移（分钟）：优先用和风真实法定/夏令时偏移，离线按经度兜底 */
+  @Trace tzOffsetMin: number = 480;
+  private apiTzOffsetMin: number = TZ_UNKNOWN;
+  private baseYmd: number[] = nightBaseYmd(480);
+
+  /** 同步目标时区并按需滚动「今夜」基准日 */
+  private updateTzAndBase(): void {
+    const nextTz: number = resolveTzOffsetMin(this.city.lat, this.city.lon, this.apiTzOffsetMin);
+    const nextBase: number[] = nightBaseYmd(nextTz);
+    const baseChanged: boolean = nextBase[0] !== this.baseYmd[0]
+      || nextBase[1] !== this.baseYmd[1]
+      || nextBase[2] !== this.baseYmd[2];
+    this.tzOffsetMin = nextTz;
+    if (baseChanged) {
+      this.baseYmd = nextBase;
+      this.dateEpoch = this.dateEpoch + 1;
+    }
+  }
 
   /** 灌入 7 天真实数据 */
   setWeek(days: DayData[]): void {
     this.weekData = days;
     this.weekLoaded = days.length > 0;
+    for (const d of days) {
+      if (d.tzOffsetMin !== TZ_UNKNOWN) {
+        this.apiTzOffsetMin = d.tzOffsetMin;
+        break;
+      }
+    }
+    this.updateTzAndBase();
     this.refresh();
   }
 
-  /** 基准夜的 YYYY-MM-DD（供 168h 复用匹配今夜） */
-  static todayKey(): string {
-    return TonightViewModel.BASE[0].toString() + '-'
-      + TonightViewModel.BASE[1].toString().padStart(2, '0') + '-'
-      + TonightViewModel.BASE[2].toString().padStart(2, '0');
+  /** 基准夜的 YYYY-MM-DD（按目标城市当地时区计算，供 168h 复用匹配今夜） */
+  todayKey(): string {
+    return formatYmdKey(this.baseYmd);
   }
 
   private dateKeyAt(absOffset: number): string {
-    const dt: Date = new Date(TonightViewModel.BASE[0], TonightViewModel.BASE[1] - 1,
-      TonightViewModel.BASE[2] + absOffset);
-    return dt.getFullYear().toString() + '-'
-      + (dt.getMonth() + 1).toString().padStart(2, '0') + '-'
-      + dt.getDate().toString().padStart(2, '0');
+    return formatYmdKey(shiftYmd(this.baseYmd, absOffset));
   }
 
   /** 某一晚是否有真实气象预报（0=今夜看 dayNow 或 weekData；其余看 weekData） */
@@ -183,54 +204,44 @@ export class TonightViewModel {
     this.weatherDegraded = b.degraded;
     this.crowdNowcast = b.crowd;
     this.dayNow = b.ok ? b.day : null;
+    if (b.ok && b.day.tzOffsetMin !== TZ_UNKNOWN) {
+      this.apiTzOffsetMin = b.day.tzOffsetMin;
+    }
+    this.updateTzAndBase();
     this.refresh();
   }
 
-  /** 相对基准夜（2026-11-07）的偏移，右滑 +1、左滑 -1 */
+  /** 相对今夜的偏移（0..6） */
   @Trace dayOffset: number = 0;
 
-  /**
-   * 「今夜」的基准日期。
-   *
-   * 凌晨 0–8 点算作前一晚（18:00 起算的那一夜），否则 00:30 打开会变成
-   * 「今天」的夜，而用户其实还在昨晚的观测窗口里。
-   */
-  private static BASE: number[] = TonightViewModel.computeBase();
-  @Trace dateEpoch: number = 0;   // 日期变化时自增，撬动 @Computed 重算
-
-  private static computeBase(): number[] {
-    const d: Date = new Date();
-    if (d.getHours() < 8) d.setDate(d.getDate() - 1);
-    return [d.getFullYear(), d.getMonth() + 1, d.getDate()];
-  }
+  @Trace dateEpoch: number = 0;   // 日期或时区跨天时自增，撬动 @Computed 重算
 
   /** 跨天了就更新基准日，返回是否发生变化 */
-  static syncToday(): boolean {
-    const t: number[] = TonightViewModel.computeBase();
-    if (t[0] === TonightViewModel.BASE[0] && t[1] === TonightViewModel.BASE[1]
-      && t[2] === TonightViewModel.BASE[2]) {
+  syncToday(): boolean {
+    const t: number[] = nightBaseYmd(this.tzOffsetMin);
+    if (t[0] === this.baseYmd[0] && t[1] === this.baseYmd[1] && t[2] === this.baseYmd[2]) {
       return false;
     }
-    TonightViewModel.BASE = t;
+    this.baseYmd = t;
+    this.dateEpoch = this.dateEpoch + 1;
     return true;
   }
 
   /** 当前夜的年月日 */
   @Computed
   get ymd(): number[] {
-    const _v: number = this.dateEpoch;   // 依赖它，跨天后才会重算
-    const d: Date = new Date(TonightViewModel.BASE[0], TonightViewModel.BASE[1] - 1,
-      TonightViewModel.BASE[2] + this.dayOffset);
-    return [d.getFullYear(), d.getMonth() + 1, d.getDate()];
+    const _v: number = this.dateEpoch;
+    const _tz: number = this.tzOffsetMin;
+    return shiftYmd(this.baseYmd, this.dayOffset);
   }
 
   @Computed
   get dateText(): string {
     const _v: number = this.dateEpoch;
+    const _tz: number = this.tzOffsetMin;
     const _l: number = this.langEpoch;
-    const d: Date = new Date(TonightViewModel.BASE[0], TonightViewModel.BASE[1] - 1,
-      TonightViewModel.BASE[2] + this.dayOffset);
-    return I18n.formatDateWithWeekday(d.getMonth() + 1, d.getDate(), d.getDay());
+    const cur: number[] = shiftYmd(this.baseYmd, this.dayOffset);
+    return I18n.formatDateWithWeekday(cur[1], cur[2], weekdayOfYmd(cur));
   }
 
   /** 切到指定绝对天数偏移（0=今夜 .. 6=第 7 晚，严格对齐 168h 真实预报窗口） */
@@ -271,6 +282,8 @@ export class TonightViewModel {
   setCity(i: number): void {
     this.cityIndex = i;
     this.city = CITIES[i];
+    this.apiTzOffsetMin = TZ_UNKNOWN;
+    this.updateTzAndBase();
     this.refresh();
   }
 
@@ -278,6 +291,8 @@ export class TonightViewModel {
   setCustomLocation(name: string, lat: number, lon: number, bortle: number): void {
     this.cityIndex = -1;
     this.city = new City(name, lat, lon, bortle);
+    this.apiTzOffsetMin = TZ_UNKNOWN;
+    this.updateTzAndBase();
     this.refresh();
   }
 
@@ -299,11 +314,13 @@ export class TonightViewModel {
     this.airNote = this.isAstroOnly ? '' : this.buildAirNote(mwDay);
     this.mwParts = milkyWayParts(mwDay, this.city, this.ymd);
     this.mwScore = this.isAstroOnly ? 0 : this.mwParts.total;
-    const tz: number = !outOfChina(this.city.lat, this.city.lon)
-      ? 8
-      : Math.max(-12, Math.min(12, Math.round(this.city.lon / 15.0)));
+    const dayTzMin: number = resolveTzOffsetMin(
+      this.city.lat,
+      this.city.lon,
+      mwDay.tzOffsetMin !== TZ_UNKNOWN ? mwDay.tzOffsetMin : this.apiTzOffsetMin
+    );
     const rs: RiseSetEvents = computeNightRiseSet(
-      this.ymd[0], this.ymd[1], this.ymd[2], this.city.lat, this.city.lon, tz);
+      this.ymd[0], this.ymd[1], this.ymd[2], this.city.lat, this.city.lon, dayTzMin / 60.0);
     this.sunRiseSetText = rs.sunSummary;
     this.astroNightText = rs.astroSummary;
     this.moonRiseSetText = rs.moonSummary;
@@ -377,9 +394,7 @@ export class TonightViewModel {
     for (let i = 0; i < 7; i++) {
       const absOff: number = i;
       const d: DayData = this.dayFor(absOff);
-      const dt: Date = new Date(TonightViewModel.BASE[0], TonightViewModel.BASE[1] - 1,
-        TonightViewModel.BASE[2] + absOff);
-      const ymd: number[] = [dt.getFullYear(), dt.getMonth() + 1, dt.getDate()];
+      const ymd: number[] = shiftYmd(this.baseYmd, absOff);
       let best: ScoreResult | null = null;
       for (const t of DEEP_TARGETS) {
         const w: Window | null = windowFor(d, this.city, t, ymd);
@@ -392,8 +407,8 @@ export class TonightViewModel {
       const row: DayScore = new DayScore();
       row.absOffset = absOff;
       row.hasWeather = hasWx;
-      row.label = I18n.formatShortDate(dt.getMonth() + 1, dt.getDate());
-      row.weekday = I18n.weekday(dt.getDay());
+      row.label = I18n.formatShortDate(ymd[1], ymd[2]);
+      row.weekday = I18n.weekday(weekdayOfYmd(ymd));
       row.total = hasWx && best !== null ? best.total : 0;
       row.grade = hasWx ? (best === null ? '—' : best.grade) : I18n.t('source_none');
       row.wet = hasWx && best !== null && best.wet;
@@ -451,9 +466,7 @@ export class TonightViewModel {
   /** 当前选中的目标（深空取当夜最佳） */
   /** 任意偏移那天的综合分（表盘红针用） */
   scoreAt(offset: number): number {
-    const dt: Date = new Date(TonightViewModel.BASE[0], TonightViewModel.BASE[1] - 1,
-      TonightViewModel.BASE[2] + offset);
-    const ymd: number[] = [dt.getFullYear(), dt.getMonth() + 1, dt.getDate()];
+    const ymd: number[] = shiftYmd(this.baseYmd, offset);
     const day: DayData = this.dayFor(offset);
     let best: number = 0;
     for (const t of DEEP_TARGETS) {
