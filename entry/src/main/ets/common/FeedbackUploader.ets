@@ -21,7 +21,7 @@ export class FeedbackUploader {
   private static pendingCtx: common.Context | null = null;
   private static pendingLat: number = 0;
   private static pendingLon: number = 0;
-  private static pendingVer: string = '1.0.0';
+  private static pendingVer: string = '1.0.1';
 
   /** 用户是否允许匿名统计（默认开，可随时关闭） */
   static async shareEnabled(ctx: common.Context): Promise<boolean> {

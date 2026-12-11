@@ -20,7 +20,7 @@ export class ApiAuth {
   /** 极简无指纹 User-Agent（仅应用名、版本号与平台，不含机型/系统细分版本/任何设备标识） */
   static userAgent(): string {
     if (ApiAuth.cachedUa.length > 0) return ApiAuth.cachedUa;
-    let ver: string = '1.0.0';
+    let ver: string = '1.0.1';
     try {
       const info: bundleManager.BundleInfo = bundleManager.getBundleInfoForSelfSync(
         bundleManager.BundleFlag.GET_BUNDLE_INFO_DEFAULT);

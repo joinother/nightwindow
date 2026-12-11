@@ -471,7 +471,7 @@ struct Index {
     if (!PrivacyService.isAllowed(this.privacyStatus)) return;
     try {
       const ctx: common.Context = getContext(this) as common.Context;
-      await FeedbackUploader.flush(ctx, this.vm.city.lat, this.vm.city.lon, '1.0.0');
+      await FeedbackUploader.flush(ctx, this.vm.city.lat, this.vm.city.lon, '1.0.1');
     } catch (e) {
       console.warn('flushFeedback failed');
     }
@@ -481,7 +481,7 @@ struct Index {
     if (!PrivacyService.isAllowed(this.privacyStatus)) return;
     try {
       const ctx: common.Context = getContext(this) as common.Context;
-      FeedbackUploader.scheduleFlush(ctx, this.vm.city.lat, this.vm.city.lon, '1.0.0', 4000);
+      FeedbackUploader.scheduleFlush(ctx, this.vm.city.lat, this.vm.city.lon, '1.0.1', 4000);
     } catch (e) {
       console.warn('scheduleFeedbackUpload failed');
     }
@@ -491,7 +491,7 @@ struct Index {
     if (!PrivacyService.isAllowed(this.privacyStatus)) return;
     try {
       const ctx: common.Context = getContext(this) as common.Context;
-      FeedbackUploader.flushPendingNow(ctx, this.vm.city.lat, this.vm.city.lon, '1.0.0').catch(() => {});
+      FeedbackUploader.flushPendingNow(ctx, this.vm.city.lat, this.vm.city.lon, '1.0.1').catch(() => {});
     } catch (e) {
       console.warn('flushFeedbackPendingNow failed');
     }
