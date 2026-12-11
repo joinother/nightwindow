@@ -234,7 +234,10 @@ export function resolveNightTheme(ymd: number[], result: ScoreResult, mwScore: n
 
   const evt: CelestialEvent | null = findEvent(dateStr);
   const phase: string = moonPhaseEvent(y, m, d);
-  const term: string = solarTermOf(y, m, d);
+  // 二十四节气仅在东亚文化圈语言（中/日/韩）展示；欧美语言保留全球天象与月相，不强推中国节气
+  const lang: string = I18n.lang();
+  const eastAsian: boolean = lang === 'zh-Hans' || lang === 'zh-Hant' || lang === 'ja' || lang === 'ko';
+  const term: string = eastAsian ? solarTermOf(y, m, d) : '';
 
   const termLoc: string = term.length > 0 ? I18n.solarTermName(term) : '';
 

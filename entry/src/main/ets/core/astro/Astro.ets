@@ -1,4 +1,5 @@
 import { I18n } from '../../common/I18n';
+import { ZonedParts, zonedPartsAt, shiftYmd } from './TzUtil';
 
 /**
  * 天文计算内核：纯函数，不依赖任何 @ohos 系统能力。
@@ -194,6 +195,12 @@ export class RiseSetEvents {
   sunSummary: string = '';
   astroSummary: string = '';
   moonSummary: string = '';
+  /** 相对当夜基准日 00:00 的小时数（跨午夜 >= 24.0，无事件为 -1） */
+  sunsetHour: number = -1;
+  sunriseHour: number = -1;
+  astroStartHour: number = -1;
+  astroEndHour: number = -1;
+  isPolarNight: boolean = false;
 }
 
 function fmtLocalHour(hLocal: number): string {
@@ -339,5 +346,60 @@ export function computeNightRiseSet(
     out.moonSummary = evalMoon(24.0) >= 0 ? I18n.t('moon_all_night') : I18n.t('moon_below_all');
   }
 
+  out.sunsetHour = sunsetH;
+  out.sunriseHour = sunriseH;
+  out.astroStartHour = astroStartH;
+  out.astroEndHour = astroEndH;
+  out.isPolarNight = sunsetH < 0 && sunriseH < 0 && evalSun(24.0) < 0;
+
   return out;
+}
+
+/**
+ * 动态跨日基准夜判定：按目的地真实天文夜结束（sunAlt 升过 -18°）翻篇，
+ * 高纬无真正天文夜时回退真实日出（sunAlt 升过 -0.833°），极昼/极夜兜底 06:00。
+ * 效果：新疆/拉萨凌晨 06:30 仍在漆黑天文夜里时保持“当前这一夜”；东部天亮后自动切入今晚。
+ */
+export function solarNightBaseYmd(
+  lat: number,
+  lon: number,
+  tzOffsetMin: number,
+  epochMs: number = Date.now()
+): number[] {
+  const parts: ZonedParts = zonedPartsAt(epochMs, tzOffsetMin);
+  const today: number[] = [parts.year, parts.month, parts.day];
+  const curH: number = parts.hour + parts.minute / 60.0;
+  if (curH >= 12.0) return today;
+
+  const prev: number[] = shiftYmd(today, -1);
+  const prevRs: RiseSetEvents = computeNightRiseSet(
+    prev[0], prev[1], prev[2], lat, lon, tzOffsetMin / 60.0);
+  let cutoffH: number = 6.0;
+  if (prevRs.astroEndHour >= 24.0) {
+    cutoffH = prevRs.astroEndHour - 24.0;
+  } else if (prevRs.sunriseHour >= 24.0) {
+    cutoffH = prevRs.sunriseHour - 24.0;
+  }
+  cutoffH = Math.max(3.0, Math.min(11.0, cutoffH));
+  return curH < cutoffH ? prev : today;
+}
+
+/**
+ * 将日落→日出时刻映射到 24 小时完整观测夜载体（12:00=0 .. 11:00⁺¹=23）内的显示区间 [startSlot, endSlot]：
+ *  - 中低纬/中国全境：紧贴真实日落与日出（如拉萨 18:00–09:00、哈尔滨冬 15:00–08:00、乌鲁木齐冬 18:00–10:00）；
+ *  - 高纬极圈超长冬夜（>65°，如 14:30 日落、10:30⁺¹ 日出）与极夜（全天黑夜）：完整覆盖无截断。
+ */
+export function nightChartRange(rs: RiseSetEvents): number[] {
+  if (rs.isPolarNight) {
+    return [0, 23];
+  }
+  const startH: number = rs.sunsetHour >= 0 ? Math.floor(rs.sunsetHour) : 18;
+  const endH: number = rs.sunriseHour >= 0 ? Math.ceil(rs.sunriseHour) : 30;
+  let s: number = Math.max(0, Math.min(12, startH - 12));      // 12:00 .. 00:00
+  let e: number = Math.max(14, Math.min(23, endH - 12));       // 02:00⁺¹ .. 11:00⁺¹
+  if (e - s < 6) {
+    s = Math.max(0, Math.min(6, s));
+    e = Math.min(23, Math.max(s + 6, e));
+  }
+  return [s, e];
 }

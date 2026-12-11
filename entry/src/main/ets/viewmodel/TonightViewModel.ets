@@ -4,9 +4,9 @@ import { scoreFor, windowFor, DEEP_TARGETS, milkyWayScore, milkyWayParts, MwPart
 import { nearestDarkSite, DarkHint } from '../core/data/DarkSites';
 import { CrowdNowcast, WeatherBundle } from '../core/weather/WeatherTypes';
 import { NightTheme, resolveNightTheme } from '../core/astro/AstroTheme';
-import { RiseSetEvents, computeNightRiseSet } from '../core/astro/Astro';
+import { RiseSetEvents, computeNightRiseSet, solarNightBaseYmd, nightChartRange } from '../core/astro/Astro';
 import {
-  TZ_UNKNOWN, resolveTzOffsetMin, nightBaseYmd, shiftYmd, weekdayOfYmd, formatYmdKey
+  TZ_UNKNOWN, resolveTzOffsetMin, shiftYmd, weekdayOfYmd, formatYmdKey
 } from '../core/astro/TzUtil';
 import { I18n } from '../common/I18n';
 
@@ -71,16 +71,20 @@ export class TonightViewModel {
   /** 今夜真实天气（拿到后覆盖演示数据） */
   private dayNow: DayData | null = null;
   private weekData: DayData[] = [];
+  private darkHintOwnerKey: string = '';
   @Trace weekLoaded: boolean = false;
   /** 目标城市当前有效时区偏移（分钟）：优先用和风真实法定/夏令时偏移，离线按经度兜底 */
   @Trace tzOffsetMin: number = 480;
+  /** 动态逐时云量图起止槽位（基于 12:00..11:00⁺¹ 24h 完整观测夜载体，随当地真实日落→日出动态变化） */
+  @Trace chartStartSlot: number = 6;
+  @Trace chartEndSlot: number = 18;
   private apiTzOffsetMin: number = TZ_UNKNOWN;
-  private baseYmd: number[] = nightBaseYmd(480);
+  private baseYmd: number[] = solarNightBaseYmd(CITIES[0].lat, CITIES[0].lon, 480);
 
-  /** 同步目标时区并按需滚动「今夜」基准日 */
+  /** 同步目标时区并按当地真实天文夜结束/日出滚动「今夜」基准日 */
   private updateTzAndBase(): void {
     const nextTz: number = resolveTzOffsetMin(this.city.lat, this.city.lon, this.apiTzOffsetMin);
-    const nextBase: number[] = nightBaseYmd(nextTz);
+    const nextBase: number[] = solarNightBaseYmd(this.city.lat, this.city.lon, nextTz);
     const baseChanged: boolean = nextBase[0] !== this.baseYmd[0]
       || nextBase[1] !== this.baseYmd[1]
       || nextBase[2] !== this.baseYmd[2];
@@ -216,9 +220,9 @@ export class TonightViewModel {
 
   @Trace dateEpoch: number = 0;   // 日期或时区跨天时自增，撬动 @Computed 重算
 
-  /** 跨天了就更新基准日，返回是否发生变化 */
+  /** 跨天（过了当地真实天文夜结束/日出）就更新基准日，返回是否发生变化 */
   syncToday(): boolean {
-    const t: number[] = nightBaseYmd(this.tzOffsetMin);
+    const t: number[] = solarNightBaseYmd(this.city.lat, this.city.lon, this.tzOffsetMin);
     if (t[0] === this.baseYmd[0] && t[1] === this.baseYmd[1] && t[2] === this.baseYmd[2]) {
       return false;
     }
@@ -303,17 +307,25 @@ export class TonightViewModel {
     }
   }
 
+  private darkHintKey(): string {
+    return this.city.lat.toFixed(3) + ',' + this.city.lon.toFixed(3) + '|' + I18n.lang();
+  }
+
+  /** 今夜实测天气对象（供零配额同格点暗夜核验复用） */
+  tonightDay(): DayData | null {
+    return this.dayNow;
+  }
+
   refresh(): void {
     this.result = this.resolve();
     this.weekRows = this.week();
-    this.darkHint = nearestDarkSite(this.city.lat, this.city.lon, this.city.bortle);
+    const dhKey: string = this.darkHintKey();
+    if (this.darkHintOwnerKey !== dhKey) {
+      this.darkHint = nearestDarkSite(this.city.lat, this.city.lon, this.city.bortle);
+      this.darkHintOwnerKey = dhKey;
+    }
     this.refScore = this.scoreAt(this.dayOffset - 1);
     const mwDay: DayData = this.dayFor(this.dayOffset);
-    this.currentHourly = this.isAstroOnly ? [] : mwDay.hourly.slice();
-    this.nightTempNote = this.buildTempNote(this.currentHourly);
-    this.airNote = this.isAstroOnly ? '' : this.buildAirNote(mwDay);
-    this.mwParts = milkyWayParts(mwDay, this.city, this.ymd);
-    this.mwScore = this.isAstroOnly ? 0 : this.mwParts.total;
     const dayTzMin: number = resolveTzOffsetMin(
       this.city.lat,
       this.city.lon,
@@ -321,18 +333,29 @@ export class TonightViewModel {
     );
     const rs: RiseSetEvents = computeNightRiseSet(
       this.ymd[0], this.ymd[1], this.ymd[2], this.city.lat, this.city.lon, dayTzMin / 60.0);
+    const range: number[] = nightChartRange(rs);
+    this.chartStartSlot = range[0];
+    this.chartEndSlot = range[1];
     this.sunRiseSetText = rs.sunSummary;
     this.astroNightText = rs.astroSummary;
     this.moonRiseSetText = rs.moonSummary;
+    this.currentHourly = this.isAstroOnly ? [] : mwDay.hourly.slice();
+    this.nightTempNote = this.buildTempNote(this.currentHourly, this.chartStartSlot, this.chartEndSlot);
+    this.airNote = this.isAstroOnly ? '' : this.buildAirNote(mwDay);
+    this.mwParts = milkyWayParts(mwDay, this.city, this.ymd);
+    this.mwScore = this.isAstroOnly ? 0 : this.mwParts.total;
     this.theme = resolveNightTheme(this.ymd, this.result, this.mwScore);
   }
 
-  /** 夜间气温区间与极简体感提示（§12.1 B9，不进评分） */
-  private buildTempNote(hourly: HourlyWeather[]): string {
+  /** 夜间气温区间与极简体感提示（§12.1 B9，仅统计真实日落→日出夜间区间，不进评分） */
+  private buildTempNote(hourly: HourlyWeather[], startIdx: number, endIdx: number): string {
     if (hourly.length === 0) return '';
+    const s: number = Math.max(0, Math.min(hourly.length - 1, startIdx));
+    const e: number = Math.max(s, Math.min(hourly.length - 1, endIdx));
     let minT: number = 999;
     let maxT: number = -999;
-    for (const h of hourly) {
+    for (let i = s; i <= e; i++) {
+      const h: HourlyWeather = hourly[i];
       if (h.temp < minT) minT = h.temp;
       if (h.temp > maxT) maxT = h.temp;
     }
@@ -424,9 +447,10 @@ export class TonightViewModel {
     return out;
   }
 
-  /** 异步补全动态暗夜点的真实地名 */
+  /** 异步补全动态暗夜点的真实地名，或升级为「今夜附近优选」 */
   setDarkHint(hint: DarkHint | null): void {
     this.darkHint = hint;
+    this.darkHintOwnerKey = this.darkHintKey();
   }
 
   /** 七天汇总文案（聚焦七天气象趋势；暗夜推荐统一放在底部专属卡片，不再重复） */
@@ -455,9 +479,9 @@ export class TonightViewModel {
     d.transp = 0.72;
     d.seeing = 2.1;
     d.aod = 0.15;
-    for (let i = 0; i < 13; i++) {
+    for (let i = 0; i < 24; i++) {
       const h: HourlyWeather = new HourlyWeather();
-      h.cloud = Math.min(95, Math.max(0, baseCloud + i * 3));
+      h.cloud = Math.min(95, Math.max(0, baseCloud + i * 2));
       d.hourly.push(h);
     }
     return d;
@@ -496,10 +520,19 @@ export class TonightViewModel {
     d.seeing = 2.1;
     d.aod = 0.15;
 
-    const clouds: number[] = [8, 6, 10, 14, 18, 24, 30, 36, 40, 44, 42, 38, 34];
+    const clouds: number[] = [
+      18, 16, 14, 12, 12, 10, 8, 6, 10, 14, 18, 24,
+      30, 36, 40, 44, 42, 38, 34, 32, 30, 28, 26, 24
+    ];
     // 演示用的分层构成：低云为主，少量中云，入夜后高云增多
-    const lowRatio: number[] = [0.7, 0.7, 0.65, 0.6, 0.6, 0.55, 0.5, 0.45, 0.45, 0.4, 0.4, 0.45, 0.5];
-    const midRatio: number[] = [0.2, 0.2, 0.2, 0.25, 0.25, 0.25, 0.3, 0.3, 0.3, 0.35, 0.35, 0.3, 0.3];
+    const lowRatio: number[] = [
+      0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.65, 0.6, 0.6, 0.55,
+      0.5, 0.45, 0.45, 0.4, 0.4, 0.45, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5
+    ];
+    const midRatio: number[] = [
+      0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.25, 0.25, 0.25, 0.3,
+      0.3, 0.3, 0.3, 0.35, 0.35, 0.3, 0.3, 0.3, 0.3, 0.3, 0.3, 0.3
+    ];
     for (let i = 0; i < clouds.length; i++) {
       const h: HourlyWeather = new HourlyWeather();
       h.cloud = clouds[i];

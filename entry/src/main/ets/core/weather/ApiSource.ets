@@ -26,6 +26,14 @@ class GridEntry {
   stale: boolean = false;
 }
 
+/** 服务端纯内存缓存顺带推算出的周边晴夜候选点（0 次额外上游调用） */
+export class NearbyClearSpot {
+  lat: number = 0;
+  lon: number = 0;
+  cloud: number = 0;
+  precip: number = 0;
+}
+
 /** 7 天逐时预报客户端缓存条目（按服务端 0.5° 格点对齐） */
 class WeekEntry {
   at: number = 0;
@@ -34,6 +42,7 @@ class WeekEntry {
   stale: boolean = false;
   degraded: string = '';
   crowd: CrowdNowcast | null = null;
+  bestSpot: NearbyClearSpot | null = null;
 }
 
 export class ApiSource {
@@ -47,6 +56,7 @@ export class ApiSource {
   static lastWeekStale: boolean = false;
   static lastWeekDegraded: string = '';
   static lastWeekCrowd: CrowdNowcast | null = null;
+  static lastWeekBestSpot: NearbyClearSpot | null = null;
   static lastGridStale: boolean = false;
   static lastGridDegraded: string = '';
   static lastHttpCode: number = 0;
@@ -106,10 +116,10 @@ export class ApiSource {
     });
   }
 
-  /** 小时 (0..23) → 夜间槽位下标 (18:00=0 .. 06:00=12)，白天返回 -1 */
+  /** 小时 (0..23) → 24 小时完整观测夜槽位下标 (12:00=0 .. 23:00=11, 00:00=12 .. 11:00=23)，覆盖全球含极圈超长冬夜 */
   private static nightSlot(hh: number): number {
-    if (hh >= 18 && hh <= 23) return hh - 18;
-    if (hh >= 0 && hh <= 6) return hh + 6;
+    if (hh >= 12 && hh <= 23) return hh - 12;
+    if (hh >= 0 && hh <= 11) return hh + 12;
     return -1;
   }
 
@@ -147,18 +157,18 @@ export class ApiSource {
     return c;
   }
 
-  /** 将稀疏的 13 个夜间槽位用最近邻补齐，保证下标严格对应 18:00..06:00 */
+  /** 将稀疏的 24 个正午-正午槽位用最近邻补齐，保证下标严格对应 12:00..11:00⁺¹ */
   private static finalizeNight(
     dateStr: string,
     slots: (HourlyWeather | null)[],
     tzOffsetMin: number = TZ_UNKNOWN
   ): DayData {
     const out: HourlyWeather[] = [];
-    for (let i = 0; i < 13; i++) {
+    for (let i = 0; i < 24; i++) {
       let hit: HourlyWeather | null = slots[i];
       if (hit === null) {
-        for (let d = 1; d < 13 && hit === null; d++) {
-          if (i + d < 13 && slots[i + d] !== null) hit = slots[i + d];
+        for (let d = 1; d < 24 && hit === null; d++) {
+          if (i + d < 24 && slots[i + d] !== null) hit = slots[i + d];
           else if (i - d >= 0 && slots[i - d] !== null) hit = slots[i - d];
         }
       }
@@ -210,9 +220,9 @@ export class ApiSource {
     d.aod = d.aod * (1 - weight) + realAod * weight;
   }
 
-  /** hours 数组 → 对齐到 18:00–06:00 的 DayData（避免白天数据错位进夜间评分） */
+  /** hours 数组 → 对齐到 12:00–11:00⁺¹ 的 24 槽 DayData */
   private static toDay(hours: Record<string, Object>[]): DayData {
-    const slots: (HourlyWeather | null)[] = new Array<HourlyWeather | null>(13).fill(null);
+    const slots: (HourlyWeather | null)[] = new Array<HourlyWeather | null>(24).fill(null);
     let dateStr: string = hours.length > 0 ? ((hours[0]['t'] as string) ?? '').substring(0, 10) : '';
     let tzOffsetMin: number = TZ_UNKNOWN;
     let matched: number = 0;
@@ -227,14 +237,14 @@ export class ApiSource {
       const hh: number = Number(t.substring(11, 13));
       const slot: number = ApiSource.nightSlot(hh);
       if (slot < 0 || slots[slot] !== null) continue;
-      if (slot <= 5 && t.length >= 10) dateStr = t.substring(0, 10);
+      if (slot <= 11 && t.length >= 10) dateStr = t.substring(0, 10);
       slots[slot] = ApiSource.parseHour(o, slot);
       matched++;
     }
 
-    // 极端情况下无有效时间戳，退回前 13 条
+    // 极端情况下无有效时间戳，退回前 24 条
     if (matched === 0) {
-      for (let i = 0; i < Math.min(13, hours.length); i++) {
+      for (let i = 0; i < Math.min(24, hours.length); i++) {
         slots[i] = ApiSource.parseHour(hours[i], i);
       }
     }
@@ -260,14 +270,14 @@ export class ApiSource {
     return c;
   }
 
-  /** 单点天气 */
-  static async wx(lat: number, lon: number): Promise<DayData | null> {
+  /** 单点天气（withAir=false 时省去实时空气质量查询，适合暗夜备选点轻量核验） */
+  static async wx(lat: number, lon: number, withAir: boolean = true): Promise<DayData | null> {
     ApiSource.lastAgeSec = 0;
     ApiSource.lastStale = false;
     ApiSource.lastDegraded = '';
     ApiSource.lastCrowd = null;
     const j: Record<string, Object> | null =
-      await ApiSource.get('/v1/wx?lat=' + lat.toFixed(3) + '&lon=' + lon.toFixed(3) + '&air=1');
+      await ApiSource.get('/v1/wx?lat=' + lat.toFixed(3) + '&lon=' + lon.toFixed(3) + (withAir ? '&air=1' : ''));
     if (j === null) {
       ApiSource.lastDegraded = ApiSource.lastHttpCode === 429 ? 'rate_limited' : 'offline';
       return null;
@@ -287,11 +297,27 @@ export class ApiSource {
     return day;
   }
 
+  private static parseBestSpot(raw: Object | undefined): NearbyClearSpot | null {
+    if (raw === undefined || raw === null) return null;
+    const o: Record<string, Object> = raw as Record<string, Object>;
+    const lat: number = Number(o['lat']);
+    const lon: number = Number(o['lon']);
+    const cloud: number = Number(o['cloud']);
+    const precip: number = o['precip'] !== undefined ? Number(o['precip']) : 0;
+    if (!Number.isFinite(lat) || !Number.isFinite(lon) || Math.abs(lat) > 85 || Math.abs(lon) > 180) {
+      return null;
+    }
+    if (!Number.isFinite(cloud) || cloud < 0 || cloud > 100) return null;
+    const s: NearbyClearSpot = new NearbyClearSpot();
+    s.lat = lat;
+    s.lon = lon;
+    s.cloud = Math.round(cloud);
+    s.precip = Number.isFinite(precip) && precip >= 0 ? precip : 0;
+    return s;
+  }
+
   /**
-   * 7 天逐时（168 小时）→ 按「夜」分组。
-   *
-   * 一夜 = 当天 18:00 到次日 06:00，所以 22:00 的小时归当天，
-   * 02:00 的小时归前一天。
+   * 7 天逐时（168 小时）→ 按 24 小时正午-正午观测夜（12:00..11:00⁺¹）分组。
    */
   static async week(lat: number, lon: number, force: boolean = false): Promise<DayData[]> {
     const cacheKey: string = ApiSource.weekGridKey(lat, lon);
@@ -303,6 +329,7 @@ export class ApiSource {
         ApiSource.lastWeekStale = hit.stale;
         ApiSource.lastWeekDegraded = hit.degraded;
         ApiSource.lastWeekCrowd = hit.crowd;
+        ApiSource.lastWeekBestSpot = hit.bestSpot;
         return hit.days;
       }
       const pending: Promise<DayData[]> | undefined = ApiSource.weekInFlight.get(cacheKey);
@@ -327,6 +354,7 @@ export class ApiSource {
     ApiSource.lastWeekStale = false;
     ApiSource.lastWeekDegraded = '';
     ApiSource.lastWeekCrowd = null;
+    ApiSource.lastWeekBestSpot = null;
     const j: Record<string, Object> | null =
       await ApiSource.get('/v1/week?lat=' + lat.toFixed(3) + '&lon=' + lon.toFixed(3) + '&air=1');
     const out: DayData[] = [];
@@ -337,6 +365,7 @@ export class ApiSource {
     ApiSource.lastWeekStale = j['stale'] === true;
     ApiSource.lastWeekDegraded = typeof j['degraded'] === 'string' ? (j['degraded'] as string) : '';
     ApiSource.lastWeekCrowd = ApiSource.parseCrowd(j['crowd']);
+    ApiSource.lastWeekBestSpot = ApiSource.parseBestSpot(j['bestSpot']);
     if (j['ok'] !== true) return out;
     const ageRaw: Object | undefined = j['age'];
     ApiSource.lastWeekAgeSec = ageRaw === undefined || ageRaw === null ? 0 : Number(ageRaw);
@@ -356,10 +385,10 @@ export class ApiSource {
       if (t.length < 13) continue;
       const hh: number = Number(t.substring(11, 13));
       const slot: number = ApiSource.nightSlot(hh);
-      if (slot < 0) continue;                   // 白天不属于任何一个观测夜
+      if (slot < 0) continue;
       let dateStr: string = t.substring(0, 10);
-      if (hh <= 6 && dateStr.length === 10) {
-        // 凌晨归到前一天（用纯 UTC 日历减 1 天，免疫本机夏令时跳变）
+      if (hh < 12 && dateStr.length === 10) {
+        // 00:00–11:00 归到前一天正午-正午观测夜（纯 UTC 日历减 1 天，免疫本机夏令时跳变）
         const y: number = Number(dateStr.substring(0, 4));
         const m: number = Number(dateStr.substring(5, 7));
         const d: number = Number(dateStr.substring(8, 10));
@@ -369,7 +398,7 @@ export class ApiSource {
       }
       let slots: (HourlyWeather | null)[] | undefined = byDate.get(dateStr);
       if (slots === undefined) {
-        slots = new Array<HourlyWeather | null>(13).fill(null);
+        slots = new Array<HourlyWeather | null>(24).fill(null);
         byDate.set(dateStr, slots);
         counts.set(dateStr, 0);
       }
@@ -384,7 +413,7 @@ export class ApiSource {
 
     for (const dateStr of byDate.keys()) {
       const cnt: number = counts.get(dateStr) ?? 0;
-      if (cnt < 3) continue;
+      if (cnt < 4) continue;
       const slots: (HourlyWeather | null)[] = byDate.get(dateStr) as (HourlyWeather | null)[];
       const dayTz: number = tzByDate.has(dateStr) ? (tzByDate.get(dateStr) as number) : fallbackTzMin;
       out.push(ApiSource.finalizeNight(dateStr, slots, dayTz));
@@ -407,6 +436,7 @@ export class ApiSource {
       entry.stale = ApiSource.lastWeekStale;
       entry.degraded = ApiSource.lastWeekDegraded;
       entry.crowd = ApiSource.lastWeekCrowd;
+      entry.bestSpot = ApiSource.lastWeekBestSpot;
       ApiSource.weekCache.set(cacheKey, entry);
     }
     return out;

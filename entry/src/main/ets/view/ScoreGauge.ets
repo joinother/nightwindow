@@ -12,6 +12,8 @@ export struct ScoreGauge {
   private ctx: CanvasRenderingContext2D =
     new CanvasRenderingContext2D(new RenderingContextSettings(true));
   private ready: boolean = false;
+  private lastDrawW: number = 0;
+  private lastDrawH: number = 0;
 
   // 平滑插值状态（60fps 阻尼缓动）
   private curScore: number = 0;
@@ -98,8 +100,12 @@ export struct ScoreGauge {
         this.curRef = this.refScore;
         this.draw();
       })
-      .onAreaChange(() => {
-        if (this.ready) {
+      .onAreaChange((_old: Area, now: Area) => {
+        const w: number = Number(now.width);
+        const h: number = Number(now.height);
+        if (this.ready && (Math.abs(w - this.lastDrawW) > 1 || Math.abs(h - this.lastDrawH) > 1)) {
+          this.lastDrawW = w;
+          this.lastDrawH = h;
           this.draw();
         }
       })

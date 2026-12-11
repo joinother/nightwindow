@@ -32,6 +32,14 @@ export class DarkHint {
   @Trace lat: number = 0;
   @Trace lon: number = 0;
   @Trace isDynamic: boolean = false;
+  /** 实测今夜观星综合分（-1 表示尚未核验天气） */
+  @Trace score: number = -1;
+  /** 是否已升级为「今夜附近优选」（实测高分晴夜机位） */
+  @Trace isClearBest: boolean = false;
+  /** 实测天气状态标签（如「今夜 76 分」/「今晚多云」/「今晚有雨」，空串表示未核验） */
+  @Trace weatherTag: string = '';
+  /** 今晚天气是否不佳（阴雨/厚云时置 true，卡片弱化提醒防白跑） */
+  @Trace weatherPoor: boolean = false;
 }
 
 const SITES: DarkSite[] = [
@@ -255,6 +263,10 @@ export async function resolveDarkHintName(originLat: number, originLon: number,
         named.lat = hint.lat;
         named.lon = hint.lon;
         named.isDynamic = false;
+        named.score = hint.score;
+        named.isClearBest = hint.isClearBest;
+        named.weatherTag = hint.weatherTag;
+        named.weatherPoor = hint.weatherPoor;
         return named;
       }
     }
@@ -266,6 +278,50 @@ export async function resolveDarkHintName(originLat: number, originLon: number,
     }
   } catch (e) {
     // 忽略逆地理异常，保留方位暗夜区名称
+  }
+  return hint;
+}
+
+/** 根据地图 49 点真实格网或服务端缓存晴夜点，构造「今夜附近优选」卡片数据（0 额外天气配额） */
+export function buildClearSpotHint(
+  originLat: number,
+  originLon: number,
+  spotLat: number,
+  spotLon: number,
+  bortle: number,
+  score: number,
+  weatherTag: string
+): DarkHint {
+  const km: number = Math.max(1, Math.round(distanceKm(originLat, originLon, spotLat, spotLon)));
+  const bearing: string = bearingOf(originLat, originLon, spotLat, spotLon);
+  const hint: DarkHint = new DarkHint();
+  hint.lat = spotLat;
+  hint.lon = spotLon;
+  hint.bortle = bortle;
+  hint.km = km;
+  hint.bearing = bearing;
+  hint.score = Math.round(score);
+  hint.isClearBest = true;
+  hint.weatherTag = weatherTag;
+  hint.weatherPoor = false;
+
+  // 若 25 km 内有知名暗夜地标，直接采用可读地标名；否则查本地地名缓存或异步逆地理补全
+  let landmark: DarkSite | null = null;
+  let bestDist: number = 25;
+  for (const s of SITES) {
+    const d: number = distanceKm(spotLat, spotLon, s.lat, s.lon);
+    if (d < bestDist) {
+      bestDist = d;
+      landmark = s;
+    }
+  }
+  if (landmark !== null) {
+    hint.name = I18n.darkSiteName(landmark.name);
+    hint.isDynamic = false;
+  } else {
+    const cachedName: string | undefined = resolvedNameCache.get(coordCacheKey(spotLat, spotLon));
+    hint.name = cachedName !== undefined ? cachedName : I18n.tf('dark_dir_zone', bearing);
+    hint.isDynamic = cachedName === undefined;
   }
   return hint;
 }

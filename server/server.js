@@ -533,6 +533,72 @@ async function requestAir(lat, lon, key) {
   }
 }
 
+function haversineKm(lat1, lon1, lat2, lon2) {
+  const rad = Math.PI / 180;
+  const dLat = (lat2 - lat1) * rad;
+  const dLon = (lon2 - lon1) * rad;
+  const a = Math.sin(dLat / 2) ** 2
+    + Math.cos(lat1 * rad) * Math.cos(lat2 * rad) * Math.sin(dLon / 2) ** 2;
+  return 6371 * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+/**
+ * 纯内存扫描已有缓存（0 次额外和风调用）：
+ * 从周边 25..300 km 的新鲜 0.5° 格点缓存里，挑出今夜夜间云量最低（<=35% 且无明显降水）的候选晴夜点。
+ */
+function findBestCachedNearby(lat, lon) {
+  const now = Date.now();
+  const maxAgeMs = 4 * 60 * 60 * 1000;
+  const selfCoord = round05(lat) + ',' + round05(lon);
+  const seen = new Set([selfCoord]);
+  let best = null;
+  let bestRank = 1e9;
+
+  const scanMap = (m) => {
+    for (const [k, entry] of m.entries()) {
+      if (!entry || !Array.isArray(entry.hours) || entry.hours.length < 6) continue;
+      if (now - entry.ts > maxAgeMs) continue;
+      const coord = k.startsWith('w:') ? k.slice(2) : k;
+      if (seen.has(coord)) continue;
+      seen.add(coord);
+      const parts = coord.split(',');
+      const cLat = Number(parts[0]);
+      const cLon = Number(parts[1]);
+      if (!Number.isFinite(cLat) || !Number.isFinite(cLon)) continue;
+      const km = haversineKm(lat, lon, cLat, cLon);
+      if (km < 25 || km > 300) continue;
+
+      // 仅看未来 24h 内当地夜间时段（18:00..06:00）平均云量与最大降水
+      let cloudSum = 0;
+      let cnt = 0;
+      let maxP = 0;
+      const lim = Math.min(24, entry.hours.length);
+      for (let i = 0; i < lim; i++) {
+        const h = entry.hours[i];
+        if (!h || typeof h.t !== 'string' || h.t.length < 13) continue;
+        const hh = Number(h.t.slice(11, 13));
+        if (hh < 18 && hh > 6) continue;
+        cloudSum += Number.isFinite(h.c) ? h.c : 100;
+        if (Number.isFinite(h.p) && h.p > maxP) maxP = h.p;
+        cnt++;
+      }
+      if (cnt < 3 || maxP >= 0.3) continue;
+      const meanCloud = cloudSum / cnt;
+      if (meanCloud > 35) continue;
+      // 云量优先，兼顾车程距离
+      const rank = meanCloud + km * 0.06;
+      if (rank < bestRank) {
+        bestRank = rank;
+        best = { lat: cLat, lon: cLon, cloud: Math.round(meanCloud), precip: Number(maxP.toFixed(1)) };
+      }
+    }
+  };
+
+  scanMap(weekCache);
+  scanMap(cache);
+  return best;
+}
+
 async function handleWeek(u) {
   const { lat, lon } = readCoordinates(u.searchParams);
   const wantAir = u.searchParams.get('air') === '1';
@@ -550,6 +616,8 @@ async function handleWeek(u) {
   if (air) body.air = air;
   const crowd = feedbackMgr.crowdSummary(lat, lon);
   if (crowd) body.crowd = crowd;
+  const bestSpot = findBestCachedNearby(lat, lon);
+  if (bestSpot) body.bestSpot = bestSpot;
   if (got.stale) body.stale = true;
   if (got.degraded) body.degraded = got.degraded;
   return body;

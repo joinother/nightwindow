@@ -1,6 +1,6 @@
 import { TonightViewModel, DayScore, CITIES } from '../viewmodel/TonightViewModel';
 import { ScoreResult, City, DayData, HourlyWeather } from '../core/data/Models';
-import { DarkHint, resolveDarkHintName } from '../core/data/DarkSites';
+import { DarkHint, resolveDarkHintName, buildClearSpotHint } from '../core/data/DarkSites';
 import { FeedbackStats, FeedbackStore, NightSlotInfo } from '../common/FeedbackStore';
 import { FavoritePlace, FavoriteStore } from '../common/FavoriteStore';
 import { WindowReminder, ReminderOutcome } from '../common/WindowReminder';
@@ -17,7 +17,7 @@ import { HeatmapBitmap } from '../core/map/HeatmapBitmap';
 import { ViirsBortle } from '../core/map/ViirsBortle';
 import { PlaceCandidate, PlaceSearch } from '../core/map/PlaceSearch';
 import { MapNavigation, PlannedRoute, NaviAppOption } from '../core/map/MapNavigation';
-import { ApiGridPoint, ApiSource } from '../core/weather/ApiSource';
+import { ApiGridPoint, ApiSource, NearbyClearSpot } from '../core/weather/ApiSource';
 import { Logger } from '../common/Logger';
 import { PermissionCenter, PermissionSnapshot } from '../common/PermissionCenter';
 import { PrivacyService, PrivacyStatus } from '../common/PrivacyService';
@@ -93,9 +93,11 @@ struct Index {
   private darkResolveSeq: number = 0;
   private pendingRouteDest: DarkHint | null = null;
 
-  // —— 滚动与视口 ——
-  @Local viewportW: number = 0;
-  @Local viewportH: number = 0;
+  // —— 滚动与视口（离散宽度档位，避免桌面端拖窗逐像素触发整树重绘）——
+  @Local widthTier: number = 4; // 0:<330 | 1:330..419 | 2:420..579 | 3:580..639 | 4:>=640
+  private lastViewportH: number = 0;
+  private resizeInsetsTimer: number = -1;
+  private darkWxVerifiedKey: string = '';
   @Local scrollProgress: number = 0; // 0 = 停在首屏海报，1 = 已滚入七天预报
   private scroller: Scroller = new Scroller();
   private sheetScroller: Scroller = new Scroller();
@@ -129,6 +131,7 @@ struct Index {
   @Local bgLayerA: number = 0;
   @Local bgLayerB: number = 0;
   @Local bgLayerBOpacity: number = 0;
+  @Local bgLayerBMounted: boolean = false;
   private activeBgLayer: number = 0;
   private waitingBgLayer: number = -1;
   private bgSwapToken: number = 0;
@@ -245,16 +248,25 @@ struct Index {
     return this.vm.cityName;
   }
 
+  private static tierOfWidth(w: number): number {
+    if (w <= 0) return 4;
+    if (w < 330) return 0;
+    if (w < 420) return 1;
+    if (w < 580) return 2;
+    if (w < 640) return 3;
+    return 4;
+  }
+
   /** 窄屏/分屏/手机宽度（<420vp） */
   @Computed
   get isCompact(): boolean {
-    return this.viewportW > 0 && this.viewportW < 420;
+    return this.widthTier <= 1;
   }
 
   /** 平板悬浮小窗/极窄窗口（<330vp） */
   @Computed
   get isMini(): boolean {
-    return this.viewportW > 0 && this.viewportW < 330;
+    return this.widthTier === 0;
   }
 
   private tr(key: string): string {
@@ -409,6 +421,9 @@ struct Index {
           this.updateClock();
           this.syncFeedbackSlotState();
           this.syncThemeBg(true);
+          if (!this.promoteNearbyBestFromServer()) {
+            this.verifyDarkHintWeather(seq);
+          }
           Logger.info('weather(168h): ok=true stale=' + b.stale + ' degraded=' + b.degraded);
           return;
         }
@@ -444,6 +459,7 @@ struct Index {
       this.updateClock();
       this.syncFeedbackSlotState();
       this.syncThemeBg(true);
+      this.verifyDarkHintWeather(seq);
       Logger.info('weather(wx): ok=' + b.ok + ' source=' + b.source
         + ' stale=' + b.stale + ' degraded=' + b.degraded);
     } catch (e) {
@@ -484,7 +500,8 @@ struct Index {
   private async syncFeedbackSlotState(): Promise<void> {
     try {
       const ctx: common.Context = getContext(this) as common.Context;
-      const slot: NightSlotInfo = FeedbackStore.currentNightSlot(this.vm.tzOffsetMin);
+      const slot: NightSlotInfo = FeedbackStore.currentNightSlot(
+        this.vm.tzOffsetMin, this.vm.city.lat, this.vm.city.lon);
       this.fbInNight = slot.inNight;
       this.fbSlotLabel = slot.slotLabel;
       this.fbTodayVal = slot.inNight ? await FeedbackStore.get(ctx, slot.slotKey) : -1;
@@ -520,7 +537,8 @@ struct Index {
     if (this.vm.dayOffset !== 0 || this.vm.isAstroOnly) return '';
     const c: CrowdNowcast | null = this.vm.crowdNowcast;
     if (c === null || c.n < 3) return '';
-    const slot: NightSlotInfo = FeedbackStore.currentNightSlot(this.vm.tzOffsetMin);
+    const slot: NightSlotInfo = FeedbackStore.currentNightSlot(
+      this.vm.tzOffsetMin, this.vm.city.lat, this.vm.city.lon);
     let rawPred: number = Math.max(0, Math.min(100, Math.round(this.result.cloudPct - getCloudBias())));
     if (this.vm.currentHourly.length > slot.hourIdx) {
       rawPred = Math.max(0, Math.min(100, Math.round(this.vm.currentHourly[slot.hourIdx].cloud)));
@@ -543,7 +561,8 @@ struct Index {
   /** 记录当前夜间 2 小时时段的天空实况（0 无云透亮 / 1 少量薄云 / 2 多云遮挡 / 3 阴天无星），对齐当小时预报云量且同档去重 */
   private async recordTonightFeedback(val: number): Promise<void> {
     try {
-      const slot: NightSlotInfo = FeedbackStore.currentNightSlot(this.vm.tzOffsetMin);
+      const slot: NightSlotInfo = FeedbackStore.currentNightSlot(
+        this.vm.tzOffsetMin, this.vm.city.lat, this.vm.city.lon);
       this.fbInNight = slot.inNight;
       this.fbSlotLabel = slot.slotLabel;
       if (!slot.inNight) {
@@ -1092,6 +1111,123 @@ struct Index {
     });
   }
 
+  /**
+   * 混合推荐 A 层（0 额外配额）：读取 /v1/week 顺带返回的周边热缓存晴夜候选点。
+   * 仅当本地今夜观星分偏低（<65）且周边存在明显更优暗夜晴点时升级为「今夜附近优选」。
+   */
+  private promoteNearbyBestFromServer(): boolean {
+    if (this.vm.dayOffset !== 0 || this.vm.isAstroOnly) return false;
+    const spot: NearbyClearSpot | null = ApiSource.lastWeekBestSpot;
+    if (spot === null || this.result.total >= 65) return false;
+    const km: number = distanceKm(this.vm.city.lat, this.vm.city.lon, spot.lat, spot.lon);
+    if (km < 25 || km > 300) return false;
+    const bortle: number = IndexGrid.bortleAt(spot.lat, spot.lon, 4);
+    if (bortle > 5) return false;
+    const cloudFactor: number = Math.max(0.15, 1 - (spot.cloud / 100) * 0.85);
+    const bortleFactor: number = Math.max(0.2, (10 - bortle) / 9);
+    const moonFactor: number = Math.max(0.55, 1 - (this.result.moonIllum / 100) * 0.35);
+    const estScore: number = Math.max(0, Math.min(98,
+      Math.round(100 * cloudFactor * (0.45 + 0.55 * bortleFactor) * moonFactor)));
+    if (estScore < 60 || estScore < this.result.total + 15) return false;
+    const cur: DarkHint | null = this.vm.darkHint;
+    if (cur !== null && cur.isClearBest && cur.score >= estScore) return true;
+    const best: DarkHint = buildClearSpotHint(
+      this.vm.city.lat, this.vm.city.lon, spot.lat, spot.lon,
+      bortle, estScore, this.trf('dark_wx_score', estScore.toString()));
+    this.vm.setDarkHint(best);
+    this.syncDarkHintName();
+    return true;
+  }
+
+  /**
+   * 混合推荐 B 层（0 额外配额）：直接复用地图已拉回的 49 点实测气象格网，
+   * 自动挑选周边 15–260 km 内 Bortle ≤ 5、实测分 ≥ 60 且明显优于当前城市的高分机位。
+   */
+  private promoteNearbyBestFromGrid(okPts: GridPoint[]): void {
+    if (this.vm.dayOffset !== 0 || this.vm.isAstroOnly || okPts.length === 0) return;
+    let bestPt: GridPoint | null = null;
+    let bestWgs: LatLon | null = null;
+    let bestKm: number = 1e9;
+    for (const g of okPts) {
+      if (!g.ok || g.bortle > 5 || g.score < 60) continue;
+      if (g.score < this.result.total + 10) continue;
+      const wgs: LatLon = gcj02ToWgs84(g.lat, g.lon);
+      const km: number = distanceKm(this.vm.city.lat, this.vm.city.lon, wgs.lat, wgs.lon);
+      if (km < 15 || km > 260) continue;
+      if (bestPt === null || g.score > bestPt.score + 1 || (Math.abs(g.score - bestPt.score) <= 1 && km < bestKm)) {
+        bestPt = g;
+        bestWgs = wgs;
+        bestKm = km;
+      }
+    }
+    if (bestPt === null || bestWgs === null) return;
+    const cur: DarkHint | null = this.vm.darkHint;
+    if (cur !== null && cur.isClearBest && cur.score >= bestPt.score + 3) return;
+    const rounded: number = Math.round(bestPt.score);
+    const best: DarkHint = buildClearSpotHint(
+      this.vm.city.lat, this.vm.city.lon, bestWgs.lat, bestWgs.lon,
+      bestPt.bortle, rounded, this.trf('dark_wx_score', rounded.toString()));
+    this.vm.setDarkHint(best);
+    this.syncDarkHintName();
+  }
+
+  /** 将核验后的实测评分与天气状态写入暗夜推荐卡片 */
+  private applyDarkHintWeather(h: DarkHint, r: ScoreResult): void {
+    h.score = r.total;
+    if (r.wet) {
+      h.weatherPoor = true;
+      h.weatherTag = this.tr('dark_wx_rain');
+    } else if (r.total < 35) {
+      h.weatherPoor = true;
+      h.weatherTag = this.tr('dark_wx_cloudy');
+    } else {
+      h.weatherPoor = false;
+      h.weatherTag = this.trf('dark_wx_score', r.total.toString());
+      if (r.total >= 60 && r.total >= this.result.total + 15) {
+        h.isClearBest = true;
+      }
+    }
+  }
+
+  /**
+   * 混合推荐 C 层（极低成本防白跑核验）：
+   *  - 若最近暗夜区与当前城市落在同一 0.5° 格点，直接本地重算（0 次请求）；
+   *  - 仅在当前城市今晚不佳（<45 分）且跨格点时，发起最多 1 次轻量 /v1/wx（不含空气质量）核验。
+   */
+  private async verifyDarkHintWeather(reqSeq: number): Promise<void> {
+    if (this.vm.dayOffset !== 0 || this.vm.isAstroOnly || !WeatherRepo.isOnline()) return;
+    const h: DarkHint | null = this.vm.darkHint;
+    if (h === null || h.isClearBest || h.weatherTag.length > 0) return;
+
+    const sameGrid: boolean = Math.round(h.lat * 2) === Math.round(this.vm.city.lat * 2)
+      && Math.round(h.lon * 2) === Math.round(this.vm.city.lon * 2);
+    const localDay: DayData | null = this.vm.tonightDay();
+    if (sameGrid && localDay !== null) {
+      const r: ScoreResult = IndexGrid.scoreAt(localDay, h.lat, h.lon, h.bortle, this.vm.ymd);
+      this.applyDarkHintWeather(h, r);
+      return;
+    }
+
+    if (this.result.total >= 45 || this.vm.weatherDegraded.length > 0) return;
+    const key: string = h.lat.toFixed(2) + ',' + h.lon.toFixed(2) + '|' + this.vm.todayKey();
+    if (key === this.darkWxVerifiedKey) return;
+    this.darkWxVerifiedKey = key;
+
+    try {
+      const day: DayData | null = await ApiSource.wx(h.lat, h.lon, false);
+      if (reqSeq !== this.weatherReqSeq || day === null) return;
+      const cur: DarkHint | null = this.vm.darkHint;
+      if (cur === null || cur.isClearBest
+        || Math.abs(cur.lat - h.lat) > 0.02 || Math.abs(cur.lon - h.lon) > 0.02) {
+        return;
+      }
+      const r: ScoreResult = IndexGrid.scoreAt(day, cur.lat, cur.lon, cur.bortle, this.vm.ymd);
+      this.applyDarkHintWeather(cur, r);
+    } catch (e) {
+      // 核验失败静默忽略，保留纯暗夜距离提示
+    }
+  }
+
   /** 加载本地收藏地点 */
   private async loadFavorites(): Promise<void> {
     const ctx: common.Context = getContext(this) as common.Context;
@@ -1377,6 +1513,7 @@ struct Index {
       this.bgLayerA = idx;
       this.bgLayerB = idx;
       this.bgLayerBOpacity = 0;
+      this.bgLayerBMounted = false;
       this.activeBgLayer = 0;
       return;
     }
@@ -1452,7 +1589,15 @@ struct Index {
       this.bgSwapTimer = -1;
     }
     this.activeBgLayer = targetLayer;
-    this.getUIContext().animateTo({ duration: 360, curve: Curve.EaseInOut }, () => {
+    this.getUIContext().animateTo({
+      duration: 360,
+      curve: Curve.EaseInOut,
+      onFinish: () => {
+        if (this.activeBgLayer === 0 && this.waitingBgLayer !== 1) {
+          this.bgLayerBMounted = false;
+        }
+      }
+    }, () => {
       this.bgLayerBOpacity = targetLayer === 1 ? 1 : 0;
     });
   }
@@ -1468,7 +1613,14 @@ struct Index {
       this.bgSwapTimer = -1;
     }
 
-    const alreadyLoaded: boolean = (targetLayer === 0 ? this.bgLayerA === next : this.bgLayerB === next);
+    const wasBMounted: boolean = this.bgLayerBMounted;
+    if (targetLayer === 1) {
+      this.bgLayerBMounted = true;
+    }
+
+    const alreadyLoaded: boolean = (targetLayer === 0
+      ? this.bgLayerA === next
+      : (wasBMounted && this.bgLayerB === next));
     if (alreadyLoaded) {
       this.commitBgFade(targetLayer, token);
       return;
@@ -1825,6 +1977,7 @@ struct Index {
       this.cachedGridNeLon = neLon;
       this.cachedGridTs = Date.now();
       this.cachedGridQuotaPaused = quotaPaused;
+      this.promoteNearbyBestFromGrid(okPts);
 
       const pm: image.PixelMap = await HeatmapBitmap.render(
         pts, n, swLat, neLat, swLon, neLon, 128, 128, avgDark, 0.08);
@@ -2194,26 +2347,57 @@ struct Index {
       this.winRef = win;
       if (!this.insetsBound) {
         this.insetsBound = true;
-        win.on('windowSizeChange', () => { this.applySafeInsets(); });
+        win.on('windowSizeChange', (sz: window.Size) => {
+          const w: number = px2vp(sz.width);
+          const h: number = px2vp(sz.height);
+          if (w > 100) {
+            const nextTier: number = Index.tierOfWidth(w);
+            if (nextTier !== this.widthTier) {
+              this.widthTier = nextTier;
+            }
+          }
+          if (h > 200) {
+            this.lastViewportH = h;
+          }
+          // 桌面端拖窗时防抖同步安全区，彻底消除逐像素 5 次同步 IPC 造成的卡顿
+          if (this.resizeInsetsTimer > 0) clearTimeout(this.resizeInsetsTimer);
+          this.resizeInsetsTimer = setTimeout(() => {
+            this.resizeInsetsTimer = -1;
+            this.applySafeInsets();
+          }, 120);
+        });
       }
       const sys: window.AvoidArea = win.getWindowAvoidArea(window.AvoidAreaType.TYPE_SYSTEM);
       const cut: window.AvoidArea = win.getWindowAvoidArea(window.AvoidAreaType.TYPE_CUTOUT);
       const rect: window.Rect = win.getWindowProperties().windowRect;
       const winW: number = px2vp(rect.width);
       const winH: number = px2vp(rect.height);
-      if (winW > 100 && Math.abs(winW - this.viewportW) > 1) {
-        this.viewportW = winW;
+      if (winW > 100) {
+        const nextTier: number = Index.tierOfWidth(winW);
+        if (nextTier !== this.widthTier) {
+          this.widthTier = nextTier;
+        }
       }
-      if (winH > 200 && Math.abs(winH - this.viewportH) > 1) {
-        this.viewportH = winH;
+      if (winH > 200) {
+        this.lastViewportH = winH;
       }
-      this.insetTop = px2vp(Math.max(sys.topRect.height, cut.topRect.height));
-      this.insetBottom = px2vp(cut.bottomRect.height);
-      this.insetLeft = px2vp(Math.max(sys.leftRect.width, cut.leftRect.width));
-      this.insetRight = px2vp(Math.max(sys.rightRect.width, cut.rightRect.width));
-      console.info('NightWindow insets top=' + this.insetTop + ' bottom=' + this.insetBottom
-        + ' left=' + this.insetLeft + ' right=' + this.insetRight
-        + ' win=' + Math.round(winW) + 'x' + Math.round(winH));
+      const nextTop: number = px2vp(Math.max(sys.topRect.height, cut.topRect.height));
+      const nextBottom: number = px2vp(cut.bottomRect.height);
+      const nextLeft: number = px2vp(Math.max(sys.leftRect.width, cut.leftRect.width));
+      const nextRight: number = px2vp(Math.max(sys.rightRect.width, cut.rightRect.width));
+      const changed: boolean = Math.abs(nextTop - this.insetTop) > 0.5
+        || Math.abs(nextBottom - this.insetBottom) > 0.5
+        || Math.abs(nextLeft - this.insetLeft) > 0.5
+        || Math.abs(nextRight - this.insetRight) > 0.5;
+      if (changed) {
+        this.insetTop = nextTop;
+        this.insetBottom = nextBottom;
+        this.insetLeft = nextLeft;
+        this.insetRight = nextRight;
+        console.info('NightWindow insets top=' + this.insetTop + ' bottom=' + this.insetBottom
+          + ' left=' + this.insetLeft + ' right=' + this.insetRight
+          + ' win=' + Math.round(winW) + 'x' + Math.round(winH));
+      }
     } catch (e) {
       console.warn('applySafeInsets failed');
     }
@@ -2483,18 +2667,19 @@ struct Index {
     if (this.searchTimer > 0) { clearTimeout(this.searchTimer); this.searchTimer = -1; }
     if (this.hintTimer > 0) { clearTimeout(this.hintTimer); this.hintTimer = -1; }
     if (this.bgSwapTimer > 0) { clearTimeout(this.bgSwapTimer); this.bgSwapTimer = -1; }
+    if (this.resizeInsetsTimer > 0) { clearTimeout(this.resizeInsetsTimer); this.resizeInsetsTimer = -1; }
     this.releaseHeatmap();
     this.unbindTilt();
   }
 
   build() {
     Stack() {
-      // —— 1. 常驻星空背景（A/B 双槽平滑淡入 + 景深视差 + 随纵滑渐进模糊）——
+      // —— 1. 常驻星空背景（A/B 双槽按需挂载 + Medium 插值降拖窗重采样开销 + 景深视差）——
       Image(this.bgList[this.bgLayerA])
         .width('100%')
         .height('100%')
         .objectFit(ImageFit.Cover)
-        .interpolation(ImageInterpolation.High)
+        .interpolation(ImageInterpolation.Medium)
         .blur(this.scrollProgress > 0.01 ? this.scrollProgress * 36 : 0)
         .scale({ x: 1.06, y: 1.06 })
         .translate({ x: this.tiltX * 10, y: this.tiltY * 10 })
@@ -2504,20 +2689,22 @@ struct Index {
           }
         })
 
-      Image(this.bgList[this.bgLayerB])
-        .width('100%')
-        .height('100%')
-        .objectFit(ImageFit.Cover)
-        .interpolation(ImageInterpolation.High)
-        .blur(this.scrollProgress > 0.01 ? this.scrollProgress * 36 : 0)
-        .opacity(this.bgLayerBOpacity)
-        .scale({ x: 1.06, y: 1.06 })
-        .translate({ x: this.tiltX * 10, y: this.tiltY * 10 })
-        .onComplete((e) => {
-          if (e !== undefined && e.loadingStatus === 1 && this.waitingBgLayer === 1) {
-            this.commitBgFade(1, this.bgSwapToken);
-          }
-        })
+      if (this.bgLayerBMounted) {
+        Image(this.bgList[this.bgLayerB])
+          .width('100%')
+          .height('100%')
+          .objectFit(ImageFit.Cover)
+          .interpolation(ImageInterpolation.Medium)
+          .blur(this.scrollProgress > 0.01 ? this.scrollProgress * 36 : 0)
+          .opacity(this.bgLayerBOpacity)
+          .scale({ x: 1.06, y: 1.06 })
+          .translate({ x: this.tiltX * 10, y: this.tiltY * 10 })
+          .onComplete((e) => {
+            if (e !== undefined && e.loadingStatus === 1 && this.waitingBgLayer === 1) {
+              this.commitBgFade(1, this.bgSwapToken);
+            }
+          })
+      }
 
       Column().width('100%').height('100%').linearGradient({ angle: 90, colors: this.sideVeil })
       Column().width('100%').height('100%').linearGradient({ angle: 180, colors: this.veilColors })
@@ -2551,11 +2738,14 @@ struct Index {
         .onAreaChange((_old: Area, now: Area) => {
           const w: number = Number(now.width);
           const h: number = Number(now.height);
-          if (w > 100 && Math.abs(w - this.viewportW) > 1) {
-            this.viewportW = w;
+          if (w > 100) {
+            const nextTier: number = Index.tierOfWidth(w);
+            if (nextTier !== this.widthTier) {
+              this.widthTier = nextTier;
+            }
           }
-          if (h > 200 && Math.abs(h - this.viewportH) > 1) {
-            this.viewportH = h;
+          if (h > 200) {
+            this.lastViewportH = h;
           }
         })
         .onDidScroll(() => {
@@ -2901,8 +3091,8 @@ struct Index {
       .opacity(Math.max(0, 1 - this.scrollProgress * 4))
       .position({ left: 0, bottom: (this.isMini ? 10 : 16) + this.insetBottom })
       .onClick(() => {
-        if (this.viewportH > 0) {
-          this.scroller.scrollTo({ xOffset: 0, yOffset: this.viewportH * 0.85, animation: true });
+        if (this.lastViewportH > 0) {
+          this.scroller.scrollTo({ xOffset: 0, yOffset: this.lastViewportH * 0.85, animation: true });
         }
       })
 
@@ -2941,7 +3131,7 @@ struct Index {
       }
     }
     .width('100%')
-    .height(this.viewportH > 0 ? this.viewportH : '100%')
+    .height('100%')
     .parallelGesture(
       PanGesture({ direction: PanDirection.Horizontal, distance: 28 })
         .onActionEnd((e: GestureEvent) => {
@@ -3083,18 +3273,20 @@ struct Index {
       .borderWidth(0.5)
       .borderColor('#24FFFFFF')
 
-      // 与上方七天卡片完全同款语言、同宽齐边的「最近暗夜」动态推荐卡片（小窗/窄屏自动上下分排，不挤按钮）
+      // 与上方七天卡片完全同款语言、同宽齐边的「最近暗夜 / 今夜附近优选」动态推荐卡片（小窗/窄屏自动上下分排，不挤按钮）
       if (this.darkHint !== null) {
         if (this.isCompact) {
           Column({ space: 10 }) {
             Column({ space: 4 }) {
               Row({ space: 6 }) {
-                Text(this.tr('nearest_dark'))
+                Text(this.darkHint!.isClearBest ? this.tr('best_nearby') : this.tr('nearest_dark'))
                   .fontSize(10)
-                  .fontColor('#7BE082')
+                  .fontColor(this.darkHint!.isClearBest ? '#F0C66B'
+                    : (this.darkHint!.weatherPoor ? '#9CA3AF' : '#7BE082'))
                   .padding({ left: 7, right: 7, top: 2, bottom: 2 })
                   .borderRadius(8)
-                  .backgroundColor('#247BE082')
+                  .backgroundColor(this.darkHint!.isClearBest ? '#29F0C66B'
+                    : (this.darkHint!.weatherPoor ? '#249CA3AF' : '#247BE082'))
                 Text(this.darkHint!.name)
                   .fontSize(14)
                   .fontColor('#FFFFFF')
@@ -3105,9 +3297,13 @@ struct Index {
               }
               .width('100%')
               Text(this.darkHint!.bearing + ' ' + this.darkHint!.km.toString()
-                + ' km · Bortle ' + this.darkHint!.bortle.toString())
+                + ' km · Bortle ' + this.darkHint!.bortle.toString()
+                + (this.darkHint!.weatherTag.length > 0 ? (' · ' + this.darkHint!.weatherTag) : ''))
                 .fontSize(11)
-                .fontColor('#A6A6A6')
+                .fontColor(this.darkHint!.weatherPoor ? '#D4A574'
+                  : (this.darkHint!.isClearBest ? '#E8D5A3' : '#A6A6A6'))
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
             }
             .alignItems(HorizontalAlign.Start)
             .width('100%')
@@ -3145,17 +3341,19 @@ struct Index {
           .borderRadius(18)
           .backgroundColor('#12FFFFFF')
           .borderWidth(0.5)
-          .borderColor('#24FFFFFF')
+          .borderColor(this.darkHint!.isClearBest ? '#4AF0C66B' : '#24FFFFFF')
         } else {
           Row({ space: 10 }) {
             Column({ space: 4 }) {
               Row({ space: 6 }) {
-                Text(this.tr('nearest_dark'))
+                Text(this.darkHint!.isClearBest ? this.tr('best_nearby') : this.tr('nearest_dark'))
                   .fontSize(10)
-                  .fontColor('#7BE082')
+                  .fontColor(this.darkHint!.isClearBest ? '#F0C66B'
+                    : (this.darkHint!.weatherPoor ? '#9CA3AF' : '#7BE082'))
                   .padding({ left: 7, right: 7, top: 2, bottom: 2 })
                   .borderRadius(8)
-                  .backgroundColor('#247BE082')
+                  .backgroundColor(this.darkHint!.isClearBest ? '#29F0C66B'
+                    : (this.darkHint!.weatherPoor ? '#249CA3AF' : '#247BE082'))
                 Text(this.darkHint!.name)
                   .fontSize(15)
                   .fontColor('#FFFFFF')
@@ -3164,9 +3362,13 @@ struct Index {
                   .textOverflow({ overflow: TextOverflow.Ellipsis })
               }
               Text(this.darkHint!.bearing + ' ' + this.darkHint!.km.toString()
-                + ' km · Bortle ' + this.darkHint!.bortle.toString())
+                + ' km · Bortle ' + this.darkHint!.bortle.toString()
+                + (this.darkHint!.weatherTag.length > 0 ? (' · ' + this.darkHint!.weatherTag) : ''))
                 .fontSize(11)
-                .fontColor('#A6A6A6')
+                .fontColor(this.darkHint!.weatherPoor ? '#D4A574'
+                  : (this.darkHint!.isClearBest ? '#E8D5A3' : '#A6A6A6'))
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
             }
             .alignItems(HorizontalAlign.Start)
             .layoutWeight(1)
@@ -3198,7 +3400,7 @@ struct Index {
           .borderRadius(20)
           .backgroundColor('#12FFFFFF')
           .borderWidth(0.5)
-          .borderColor('#24FFFFFF')
+          .borderColor(this.darkHint!.isClearBest ? '#4AF0C66B' : '#24FFFFFF')
         }
       }
 
@@ -3336,16 +3538,16 @@ struct Index {
                   .color('#FFFFFF')
               }
             }
-            .layoutWeight((this.isCompact || this.viewportW < 640) ? 1 : 0)
-            .width((this.isCompact || this.viewportW < 640) ? undefined : '44%')
-            .constraintSize((this.isCompact || this.viewportW < 640) ? { minWidth: 0 } : { minWidth: 180, maxWidth: 340 })
+            .layoutWeight(this.widthTier <= 3 ? 1 : 0)
+            .width(this.widthTier <= 3 ? undefined : '44%')
+            .constraintSize(this.widthTier <= 3 ? { minWidth: 0 } : { minWidth: 180, maxWidth: 340 })
             .padding({ left: this.isMini ? 10 : 12, right: this.isMini ? 8 : 10 })
             .borderRadius(18)
             .backgroundBlurStyle(BlurStyle.COMPONENT_THICK)
             .borderWidth(0.5)
             .borderColor('#40FFFFFF')
 
-            if (!this.isCompact && this.viewportW >= 640 && this.gridHint.length > 0) {
+            if (this.widthTier >= 4 && this.gridHint.length > 0) {
               Text(this.gridHint)
                 .fontSize(10)
                 .fontColor('#CCCCCC')
@@ -3359,7 +3561,7 @@ struct Index {
                 .flexShrink(1)
             }
 
-            if (!this.isCompact && this.viewportW >= 640) {
+            if (this.widthTier >= 4) {
               Blank()
             }
 
@@ -3490,7 +3692,7 @@ struct Index {
             .scrollBar(BarState.Off)
             .width('100%')
           }
-          if ((this.isCompact || this.viewportW < 580) && this.searchResults.length === 0) {
+          if (this.widthTier <= 2 && this.searchResults.length === 0) {
             // 小窗/竖屏精简单行色标 + 状态标签，彻底避开底部操作栏与地图控件，绝不裁剪多语言文字
             Row({ space: 6 }) {
               Row({ space: 8 }) {
@@ -3530,7 +3732,7 @@ struct Index {
         .position({ top: 0, left: 0 })
 
         // 左下：磨砂图例（仅宽屏展示，中窄屏已合并到顶部极简单行色标，避免与底部按钮互相遮挡或裁剪）
-        if (!this.isCompact && this.viewportW >= 580) {
+        if (this.widthTier >= 3) {
           Column({ space: 5 }) {
             Text(this.tr('legend_title')).fontSize(10).fontColor('#B3B3B3').maxLines(1)
             LegendRow({ color: '#4CAF50', label: this.tr('legend_80') })
@@ -3856,12 +4058,14 @@ struct Index {
           .alignItems(VerticalAlign.Center)
         }
 
-        // §7.1 极简逐时云量曲线 + 最佳窗口带（可点按/滑动查看任意小时）
+        // §7.1 极简逐时云量曲线 + 最佳窗口带（随当地真实日落→日出动态展开，可点按/滑动查看任意小时）
         if (!this.vm.isAstroOnly && this.vm.currentHourly.length > 1) {
           NightCloudChart({
             hourly: this.vm.currentHourly,
             winStart: this.result.window !== null ? this.result.window.start : -1,
             winEnd: this.result.window !== null ? this.result.window.end : -1,
+            rangeStart: this.vm.chartStartSlot,
+            rangeEnd: this.vm.chartEndSlot,
             langEpoch: this.langEpoch
           })
         }

@@ -150,6 +150,21 @@ export class WeatherRepo {
       h.dewPoint = f.length > 11 ? Number(f[11]) : -999;
       d.hourly.push(h);
     }
+    // 兼容旧版 13 槽（18:00..06:00）与 19 槽（16:00..10:00⁺¹）本地缓存：平滑升维到 24 槽正午-正午载体（12:00..11:00⁺¹）
+    if (d.hourly.length === 13) {
+      const padded: HourlyWeather[] = [];
+      for (let i = 0; i < 6; i++) padded.push(d.hourly[0]);
+      for (const h of d.hourly) padded.push(h);
+      const last: HourlyWeather = d.hourly[12];
+      for (let i = 0; i < 5; i++) padded.push(last);
+      d.hourly = padded;
+    } else if (d.hourly.length === 19) {
+      const padded: HourlyWeather[] = [];
+      for (let i = 0; i < 4; i++) padded.push(d.hourly[0]);
+      for (const h of d.hourly) padded.push(h);
+      padded.push(d.hourly[18]);
+      d.hourly = padded;
+    }
     return d;
   }
 

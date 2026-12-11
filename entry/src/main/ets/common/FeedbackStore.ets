@@ -1,6 +1,7 @@
 import { preferences } from '@kit.ArkData';
 import { common } from '@kit.AbilityKit';
 import { distanceKm } from '../core/geo/Coord';
+import { julianDay, sunAlt, solarNightBaseYmd } from '../core/astro/Astro';
 import {
   deviceTzOffsetMin, zonedPartsAt, ZonedParts, shiftYmd, formatYmdKey
 } from '../core/astro/TzUtil';
@@ -50,35 +51,40 @@ export class FeedbackStore {
     return (n < 10 ? '0' : '') + n.toString();
   }
 
-  /** 计算当前时刻所属的夜间 2 小时实况桶（按目标地当地时区判定 18:00–06:59，白天 07:00–17:59 禁用以防白天污染夜间预报） */
-  static currentNightSlot(tzOffsetMin?: number): NightSlotInfo {
+  /**
+   * 计算当前时刻所属的夜间 2 小时实况桶：
+   *  - 有经纬度时按真实太阳高度角（sunAlt < -6°，民用暮光结束至晨光开始）判定入夜，兼顾东北早落与新疆/拉萨早晚出；
+   *  - 无经纬度时兜底 18:00–06:59；hourIdx 严格对齐 19 槽宽夜载体（16:00=0 .. 10:00⁺¹=18）。
+   */
+  static currentNightSlot(tzOffsetMin?: number, lat?: number, lon?: number): NightSlotInfo {
     const out: NightSlotInfo = new NightSlotInfo();
     const tz: number = tzOffsetMin !== undefined ? tzOffsetMin : deviceTzOffsetMin();
-    const parts: ZonedParts = zonedPartsAt(Date.now(), tz);
+    const nowMs: number = Date.now();
+    const parts: ZonedParts = zonedPartsAt(nowMs, tz);
     const h: number = parts.hour;
-    const inNight: boolean = h >= 18 || h <= 6;
+
+    let inNight: boolean = h >= 18 || h <= 6;
+    if (lat !== undefined && lon !== undefined) {
+      const hUT: number = parts.hour + parts.minute / 60.0 - tz / 60.0;
+      const jdNow: number = julianDay(parts.year, parts.month, parts.day, hUT);
+      inNight = sunAlt(jdNow, lat, lon) < -6.0;
+    }
     out.inNight = inNight;
 
-    const base: number[] = h < 8
-      ? shiftYmd([parts.year, parts.month, parts.day], -1)
-      : [parts.year, parts.month, parts.day];
+    const base: number[] = (lat !== undefined && lon !== undefined)
+      ? solarNightBaseYmd(lat, lon, tz, nowMs)
+      : (h < 6 ? shiftYmd([parts.year, parts.month, parts.day], -1) : [parts.year, parts.month, parts.day]);
     out.dateKey = formatYmdKey(base);
 
-    let bucket: number = 18;
-    let endH: number = 20;
-    if (h >= 18 && h <= 19) { bucket = 18; endH = 20; }
-    else if (h >= 20 && h <= 21) { bucket = 20; endH = 22; }
-    else if (h >= 22 && h <= 23) { bucket = 22; endH = 0; }
-    else if (h >= 0 && h <= 1) { bucket = 0; endH = 2; }
-    else if (h >= 2 && h <= 3) { bucket = 2; endH = 4; }
-    else if (h >= 4 && h <= 6) { bucket = 4; endH = 7; }
+    const bucket: number = Math.floor(h / 2) * 2;
+    const endH: number = (bucket + 2) % 24;
 
     out.bucketHour = bucket;
     out.slotKey = out.dateKey + '#' + FeedbackStore.pad2(bucket);
     const sMark: string = bucket < 12 ? '⁺¹' : '';
     const eMark: string = (endH === 0 || endH < 12) ? '⁺¹' : '';
     out.slotLabel = FeedbackStore.pad2(bucket) + ':00' + sMark + '–' + FeedbackStore.pad2(endH) + ':00' + eMark;
-    out.hourIdx = h >= 18 ? Math.min(12, h - 18) : (h <= 6 ? Math.min(12, h + 6) : 0);
+    out.hourIdx = h >= 12 ? (h - 12) : (h + 12);
     return out;
   }
 

@@ -32,8 +32,13 @@ function hourAtSafe(day: DayData, i: number): HourlyWeather | null {
   return day.hourly[idx];
 }
 
-/** 18:00 起算的小时表 */
-export const HOURS: number[] = [18, 19, 20, 21, 22, 23, 0, 1, 2, 3, 4, 5, 6];
+/** 完整 24 小时正午到次日正午观测夜载体（12:00=0 .. 11:00⁺¹=23），零截断覆盖全球含南北极圈超长冬夜 */
+export const NIGHT_START_HOUR: number = 12;
+export const NIGHT_SLOT_COUNT: number = 24;
+export const HOURS: number[] = [
+  12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
+  0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11
+];
 
 /** 由用户反馈学到的云量偏差（正=预报偏少，负=预报偏多），单位：百分点 */
 let CLOUD_BIAS: number = 0;
@@ -134,7 +139,24 @@ export function scoreFor(day: DayData, city: City, target: TargetPoint, win: Win
   res.targetName = I18n.targetName(target.name);
   res.window = win;
 
-  const seg: HourlyWeather[] = win === null ? day.hourly : day.hourly.slice(win.start, win.end + 1);
+  let seg: HourlyWeather[];
+  if (win !== null) {
+    seg = day.hourly.slice(win.start, win.end + 1);
+  } else {
+    // 无窗口时仅统计真实暗夜时段（太阳低于 -6°），避免 16:00/10:00 白天槽稀释夜间云量
+    const darkSeg: HourlyWeather[] = [];
+    const tzH: number = tzHoursFor(city.lat, city.lon, day.tzOffsetMin);
+    const lim: number = Math.min(HOURS.length, day.hourly.length);
+    for (let i = 0; i < lim; i++) {
+      const hh: number = HOURS[i];
+      const dd: number = hh < 12 ? ymd[2] + 1 : ymd[2];
+      const jdH: number = julianDayLocal(ymd[0], ymd[1], dd, hh - tzH);
+      if (sunAlt(jdH, city.lat, city.lon) < -6) {
+        darkSeg.push(day.hourly[i]);
+      }
+    }
+    seg = darkSeg.length > 0 ? darkSeg : day.hourly.slice(6, Math.min(19, day.hourly.length));
+  }
 
   // 云量：分层加权后的有效遮蔽（高空卷云通常较薄，透光影响约按 1/3 折算）
   const effCloud = (h: HourlyWeather): number => {

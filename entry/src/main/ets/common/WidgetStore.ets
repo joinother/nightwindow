@@ -2,7 +2,7 @@ import { preferences } from '@kit.ArkData';
 import { common } from '@kit.AbilityKit';
 import { formBindingData, formInfo, formProvider } from '@kit.FormKit';
 import { BusinessError } from '@kit.BasicServicesKit';
-import { computeNightRiseSet, julianDay, moonEq, MoonState, RiseSetEvents } from '../core/astro/Astro';
+import { computeNightRiseSet, julianDay, moonEq, MoonState, RiseSetEvents, solarNightBaseYmd } from '../core/astro/Astro';
 import { resolveNightTheme } from '../core/astro/AstroTheme';
 import { ScoreResult } from '../core/data/Models';
 import { moonPhaseName } from '../core/score/Score';
@@ -160,7 +160,7 @@ export class WidgetStore {
 
     const tzMin: number = resolveTzOffsetMin(snap.lat, snap.lon, snap.tzOffsetMin);
     const tz: number = tzMin / 60.0;
-    const ymd: number[] = WidgetStore.todayYmd(tzMin);
+    const ymd: number[] = solarNightBaseYmd(snap.lat, snap.lon, tzMin);
     const rs: RiseSetEvents = computeNightRiseSet(ymd[0], ymd[1], ymd[2], snap.lat, snap.lon, tz);
     snap.sunText = rs.sunSummary;
     snap.astroText = rs.astroSummary;
@@ -236,7 +236,7 @@ export class WidgetStore {
 
     const tzMin: number = resolveTzOffsetMin(snap.lat, snap.lon, snap.tzOffsetMin);
     const tz: number = tzMin / 60.0;
-    const ymd: number[] = WidgetStore.todayYmd(tzMin);
+    const ymd: number[] = solarNightBaseYmd(snap.lat, snap.lon, tzMin);
     const todayKey: string = WidgetStore.dateKeyOf(ymd);
 
     // 跨到新一晚时诚实更新月相并按当天节气/天象/日期自动切换背景图，绝不拿昨夜分数冒充今夜

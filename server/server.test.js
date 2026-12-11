@@ -479,3 +479,75 @@ test('POST /v1/feedback validates schema, enforces HMAC auth, and writes anonymo
   assert.equal(lines[1].hour, 2);
   assert.equal('ip' in lines[0], false);
 });
+
+test('GET /v1/week attaches bestSpot from fresh RAM cache with zero extra upstream calls', async (context) => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'nightwindow-bestspot-'));
+  const keys = ['NW_CACHE_FILE', 'NW_USAGE_FILE', 'NW_TRUSTED_PROXY', 'NW_DAILY_LIMIT'];
+  const prev = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+  process.env.NW_CACHE_FILE = path.join(directory, 'cache.json');
+  process.env.NW_USAGE_FILE = path.join(directory, 'usage.json');
+  process.env.NW_TRUSTED_PROXY = '';
+  process.env.NW_DAILY_LIMIT = '50';
+
+  delete require.cache[require.resolve('./server')];
+  const { server } = require('./server');
+  let calls = 0;
+  const makeHours = (cloud, precip) => ['18', '19', '20', '21', '22', '23', '00', '01'].map((hh) => ({
+    fxTime: `2026-12-11T${hh}:00+08:00`,
+    cloud: String(cloud),
+    windSpeed: '5',
+    wind360: '90',
+    humidity: '50',
+    precip: String(precip),
+    pressure: '1015',
+    temp: '6',
+    dew: '0'
+  }));
+
+  context.mock.method(globalThis, 'fetch', async (url) => {
+    calls++;
+    const u = String(url);
+    if (u.includes('103.00,30.50')) {
+      return { ok: true, json: async () => ({ code: '200', hourly: makeHours(10, 0) }) };
+    }
+    if (u.includes('104.50,30.50')) {
+      return { ok: true, json: async () => ({ code: '200', hourly: makeHours(85, 1.2) }) };
+    }
+    return { ok: true, json: async () => ({ code: '200', hourly: makeHours(92, 0.5) }) };
+  });
+
+  context.after(async () => {
+    await new Promise((resolve) => server.close(resolve));
+    delete require.cache[require.resolve('./server')];
+    fs.rmSync(directory, { recursive: true, force: true });
+    for (const [k, v] of Object.entries(prev)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  });
+
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const request = (route) => new Promise((resolve, reject) => {
+    http.get({ hostname: '127.0.0.1', port: server.address().port, path: route }, (response) => {
+      let body = '';
+      response.setEncoding('utf8');
+      response.on('data', (chunk) => { body += chunk; });
+      response.on('end', () => resolve({ status: response.statusCode, body: JSON.parse(body) }));
+      response.on('error', reject);
+    }).on('error', reject);
+  });
+
+  // Prime one clear mountain grid (103.0, 30.5) and one rainy nearby grid (104.5, 30.5)
+  const rClear = await request('/v1/week?lat=30.5&lon=103.0');
+  assert.equal(rClear.body.ok, true);
+  assert.equal(rClear.body.bestSpot, undefined);
+  const rRain = await request('/v1/wx?lat=30.5&lon=104.5');
+  assert.equal(rRain.body.ok, true);
+  assert.equal(calls, 2);
+
+  // Query cloudy Chengdu (~100 km east of 103.0, 30.5): must attach clear bestSpot with only 1 upstream call
+  const rCity = await request('/v1/week?lat=30.7&lon=104.1');
+  assert.equal(rCity.body.ok, true);
+  assert.equal(calls, 3);
+  assert.deepEqual(rCity.body.bestSpot, { lat: 30.5, lon: 103, cloud: 10, precip: 0 });
+});
