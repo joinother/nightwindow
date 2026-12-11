@@ -381,7 +381,7 @@ struct Index {
         return;
       }
 
-      const days: DayData[] = await ApiSource.week(lat, lon);
+      const days: DayData[] = await ApiSource.week(lat, lon, force);
       if (seq !== this.weatherReqSeq) return;
       if (days.length > 0) {
         this.vm.setWeek(days);
@@ -394,6 +394,10 @@ struct Index {
             tonight = d;
             break;
           }
+        }
+        // 凌晨 04:00–05:59 昨晚剩余槽位不足 3 小时时，/v1/week 已返回干净的下一晚预报，直接复用 days[0] 不再重复打 /v1/wx
+        if (tonight === null) {
+          tonight = days[0];
         }
         if (tonight !== null) {
           const b: WeatherBundle = await WeatherRepo.fromWeekTonight(
@@ -2221,8 +2225,12 @@ struct Index {
     this.privacyServicesStarted = true;
     this.bindTilt();
     this.flushFeedback();
-    this.loadAllWeather(false);
+    // 先同步尝试读取系统缓存定位再发首帧天气，避免先白查默认城市再立刻重查用户所在城市
+    const reqSeqBeforeLocate: number = this.weatherReqSeq;
     this.autoLocateIfGranted();
+    if (this.weatherReqSeq === reqSeqBeforeLocate) {
+      this.loadAllWeather(false);
+    }
     // 每 7 天静默同步一次区域模型偏置表，供冷启动（本地 < 3 晚）平滑兜底
     const ctx: common.Context = getContext(this) as common.Context;
     RegionalBiasStore.syncIfStale(ctx).then((updated: boolean) => {

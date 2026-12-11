@@ -60,13 +60,13 @@ export class WidgetStore {
     return preferences.getPreferencesSync(ctx, { name: storeName });
   }
 
-  /** 与主程序一致的「今夜」观测基准日（凌晨 0–8 点归属前一晚；支持按目标地时区计算） */
+  /** 与主程序一致的「今夜」观测基准日（凌晨 0–5 点归属前一晚，06:00 起切入今晚） */
   static todayYmd(tzOffsetMin?: number): number[] {
     if (tzOffsetMin !== undefined) {
       return nightBaseYmd(tzOffsetMin);
     }
     const d: Date = new Date();
-    if (d.getHours() < 8) d.setDate(d.getDate() - 1);
+    if (d.getHours() < 6) d.setDate(d.getDate() - 1);
     return [d.getFullYear(), d.getMonth() + 1, d.getDate()];
   }
 

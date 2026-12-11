@@ -118,12 +118,12 @@ export function formatYmdKey(ymd: number[]): string {
 
 /**
  * 计算目标时区当前的「今夜」基准日 [y, m, d]：
- * 当地凌晨 0–8 点仍归属前一晚（18:00 起算的那一夜）。
+ * 当地凌晨 0–5 点仍归属前一晚（18:00–06:00 观测夜），06:00 起自然切入今晚，与 168h 逐时预报完全对齐。
  */
 export function nightBaseYmd(tzOffsetMin: number, epochMs: number = Date.now()): number[] {
   const p: ZonedParts = zonedPartsAt(epochMs, tzOffsetMin);
   const base: number[] = [p.year, p.month, p.day];
-  return p.hour < 8 ? shiftYmd(base, -1) : base;
+  return p.hour < 6 ? shiftYmd(base, -1) : base;
 }
 
 /** 按目标时区格式化当前 HH:MM 时钟 */

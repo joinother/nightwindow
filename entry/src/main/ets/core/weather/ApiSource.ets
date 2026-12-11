@@ -26,6 +26,16 @@ class GridEntry {
   stale: boolean = false;
 }
 
+/** 7 天逐时预报客户端缓存条目（按服务端 0.5° 格点对齐） */
+class WeekEntry {
+  at: number = 0;
+  days: DayData[] = [];
+  ageSec: number = 0;
+  stale: boolean = false;
+  degraded: string = '';
+  crowd: CrowdNowcast | null = null;
+}
+
 export class ApiSource {
   static readonly BASE: string = 'https://skyinstrument.cn/nw';
   /** 上次取数时上游数据已经放了多久（秒），用来校正本地缓存起点 */
@@ -50,6 +60,18 @@ export class ApiSource {
   private static gridCache: Map<string, GridEntry> = new Map();
   private static readonly GRID_TTL: number = 10 * 60 * 1000;   // 10 分钟
   private static readonly GRID_MAX: number = 30;               // 最多留 30 片区域
+
+  /** 客户端 7 天预报内存缓存与并发去重（与服务端 0.5° 格点对齐，消除粗/精定位连击与地图微移重复请求） */
+  private static weekCache: Map<string, WeekEntry> = new Map();
+  private static weekInFlight: Map<string, Promise<DayData[]>> = new Map();
+  private static readonly WEEK_TTL: number = 10 * 60 * 1000;   // 10 分钟
+  private static readonly WEEK_MAX: number = 30;
+
+  private static weekGridKey(lat: number, lon: number): string {
+    const rLat: number = Math.round(lat * 2) / 2;
+    const rLon: number = Math.round(lon * 2) / 2;
+    return rLat.toFixed(1) + ',' + rLon.toFixed(1);
+  }
 
   private static get(path: string): Promise<Record<string, Object> | null> {
     ApiSource.lastHttpCode = 0;
@@ -271,7 +293,36 @@ export class ApiSource {
    * 一夜 = 当天 18:00 到次日 06:00，所以 22:00 的小时归当天，
    * 02:00 的小时归前一天。
    */
-  static async week(lat: number, lon: number): Promise<DayData[]> {
+  static async week(lat: number, lon: number, force: boolean = false): Promise<DayData[]> {
+    const cacheKey: string = ApiSource.weekGridKey(lat, lon);
+    if (!force) {
+      const hit: WeekEntry | undefined = ApiSource.weekCache.get(cacheKey);
+      if (hit !== undefined && Date.now() - hit.at < ApiSource.WEEK_TTL) {
+        const elapsedSec: number = Math.max(0, Math.round((Date.now() - hit.at) / 1000));
+        ApiSource.lastWeekAgeSec = hit.ageSec + elapsedSec;
+        ApiSource.lastWeekStale = hit.stale;
+        ApiSource.lastWeekDegraded = hit.degraded;
+        ApiSource.lastWeekCrowd = hit.crowd;
+        return hit.days;
+      }
+      const pending: Promise<DayData[]> | undefined = ApiSource.weekInFlight.get(cacheKey);
+      if (pending !== undefined) {
+        return pending;
+      }
+    }
+
+    const task: Promise<DayData[]> = ApiSource.fetchWeek(lat, lon, cacheKey);
+    ApiSource.weekInFlight.set(cacheKey, task);
+    try {
+      return await task;
+    } finally {
+      if (ApiSource.weekInFlight.get(cacheKey) === task) {
+        ApiSource.weekInFlight.delete(cacheKey);
+      }
+    }
+  }
+
+  private static async fetchWeek(lat: number, lon: number, cacheKey: string): Promise<DayData[]> {
     ApiSource.lastWeekAgeSec = 0;
     ApiSource.lastWeekStale = false;
     ApiSource.lastWeekDegraded = '';
@@ -343,6 +394,20 @@ export class ApiSource {
     if (airObj !== undefined && airObj !== null) {
       if (out.length > 0) ApiSource.applyAir(out[0], airObj, 1.0);
       if (out.length > 1) ApiSource.applyAir(out[1], airObj, 0.45);
+    }
+    if (out.length > 0 && ApiSource.lastWeekDegraded.length === 0) {
+      if (ApiSource.weekCache.size >= ApiSource.WEEK_MAX) {
+        const oldestKey: string | undefined = ApiSource.weekCache.keys().next().value;
+        if (oldestKey !== undefined) ApiSource.weekCache.delete(oldestKey);
+      }
+      const entry: WeekEntry = new WeekEntry();
+      entry.at = Date.now();
+      entry.days = out;
+      entry.ageSec = ApiSource.lastWeekAgeSec;
+      entry.stale = ApiSource.lastWeekStale;
+      entry.degraded = ApiSource.lastWeekDegraded;
+      entry.crowd = ApiSource.lastWeekCrowd;
+      ApiSource.weekCache.set(cacheKey, entry);
     }
     return out;
   }
