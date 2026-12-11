@@ -227,6 +227,23 @@ export function nearestDarkSite(lat: number, lon: number, currentBortle: number)
   return curated;
 }
 
+/** 精简冗长的中文行政区划后缀（如「昌吉回族自治州」→「昌吉」、「阜康市」→「阜康」），保留可读地名且不误伤两字短名 */
+export function shortenAdminName(raw: string, stripDistrictUnit: boolean = false): string {
+  const s: string = raw.trim();
+  if (s.length <= 2) return s;
+  let out: string = s.replace(
+    /(?:维吾尔|回族|藏族|羌族|彝族|苗族|土家族|蒙古族|蒙古|哈萨克|柯尔克孜|傣族|景颇族|傈僳族|白族|哈尼族|壮族|布依族|侗族|朝鲜族|黎族|水族|瑶族|满族|畲族|东乡族|撒拉族|保安族|裕固族|怒族|独龙族|拉祜族|佤族|纳西族|仡佬族|毛南族|仫佬族|普米族|阿昌族|锡伯族|塔吉克|鄂温克|鄂伦春|达斡尔|布朗族|基诺族|门巴族|珞巴族)+自治[州县区旗]$/,
+    ''
+  );
+  if (out === s) {
+    out = s.replace(/自治[州县区旗]$|特别行政区$|林区$|地区$|盟$|市$/, '');
+  }
+  if (stripDistrictUnit && out === s) {
+    out = s.replace(/[县区旗]$/, '');
+  }
+  return out.length >= 2 ? out : s;
+}
+
 /**
  * 异步把动态 VIIRS 暗夜点解析为真实陆地地名（县/区/镇）；
  * 若逆地理编码返回空（例如近海无人海域），则回退到最近陆地暗夜圣地。
@@ -246,9 +263,9 @@ export async function resolveDarkHintName(originLat: number, originLon: number,
     const addrs: Array<geoLocationManager.GeoAddress> = await geoLocationManager.getAddressesFromLocation(req);
     if (addrs !== undefined && addrs.length > 0) {
       const a: geoLocationManager.GeoAddress = addrs[0];
-      const city: string = (a.locality !== undefined ? a.locality : '').replace(/市$/, '');
-      const dist: string = a.subLocality !== undefined ? a.subLocality : '';
-      const admin: string = (a.administrativeArea !== undefined ? a.administrativeArea : '').replace(/[省市]$/, '');
+      const city: string = shortenAdminName(a.locality !== undefined ? a.locality : '');
+      const dist: string = shortenAdminName(a.subLocality !== undefined ? a.subLocality : '');
+      const admin: string = shortenAdminName((a.administrativeArea !== undefined ? a.administrativeArea : '').replace(/省$/, ''));
       const label: string = dist.length > 0
         ? (city.length > 0 && dist !== city ? (city + '·' + dist) : dist)
         : (city.length > 0 ? city : admin);

@@ -1,6 +1,6 @@
 import { TonightViewModel, DayScore, CITIES } from '../viewmodel/TonightViewModel';
 import { ScoreResult, City, DayData, HourlyWeather } from '../core/data/Models';
-import { DarkHint, resolveDarkHintName, buildClearSpotHint } from '../core/data/DarkSites';
+import { DarkHint, resolveDarkHintName, buildClearSpotHint, shortenAdminName } from '../core/data/DarkSites';
 import { FeedbackStats, FeedbackStore, NightSlotInfo } from '../common/FeedbackStore';
 import { FavoritePlace, FavoriteStore } from '../common/FavoriteStore';
 import { WindowReminder, ReminderOutcome } from '../common/WindowReminder';
@@ -950,13 +950,14 @@ struct Index {
           } else if (dist.length > 0 && subRoad.length > 0 && subRoad !== dist) {
             label = dist + ' · ' + subRoad;
           } else if (city.length > 0 && dist.length > 0 && dist !== city) {
-            label = city.replace(/市$/, '') + ' · ' + dist;
+            label = shortenAdminName(city) + ' · ' + shortenAdminName(dist);
           } else if (dist.length > 0) {
-            label = dist;
+            label = shortenAdminName(dist);
           } else if (city.length > 0) {
+            const shortCity: string = shortenAdminName(city);
             label = (country.length > 0 && country !== '中国' && country !== '中华人民共和国')
-              ? (city + ' · ' + country)
-              : city;
+              ? (shortCity + ' · ' + country)
+              : shortCity;
           } else if (admin.length > 0) {
             label = (country.length > 0 && country !== '中国' && country !== '中华人民共和国')
               ? (admin + ' · ' + country)
@@ -2841,17 +2842,21 @@ struct Index {
         Row({ space: 4 }) {
           Text(this.cityName2)
             .fontSize(this.isMini ? 17 : (this.isCompact ? 19 : 21))
+            .minFontSize(this.isMini ? 13 : 15)
+            .maxFontSize(this.isMini ? 17 : (this.isCompact ? 19 : 21))
             .fontColor('#FFFFFF')
             .fontWeight(FontWeight.Medium)
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
-            .constraintSize({ maxWidth: this.isMini ? 210 : 320 })
+            .flexShrink(1)
             .textShadow({ radius: 12, color: '#B3000000' })
           Text('▾')
             .fontSize(13)
             .fontColor('#CCFFFFFF')
+            .flexShrink(0)
             .textShadow({ radius: 10, color: '#B3000000' })
         }
+        .constraintSize({ maxWidth: this.isMini ? '92%' : (this.isCompact ? '88%' : '76%') })
         .padding({ left: 12, right: 10, top: this.isMini ? 4 : 6, bottom: this.isMini ? 4 : 6 })
         .borderRadius(18)
         .onClick(() => { this.openMap(); })
